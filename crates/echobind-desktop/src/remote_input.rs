@@ -5,7 +5,10 @@
 //! stage of the video pipeline.
 
 use super::SessionEvent;
-use echobind_core::input::{ClipboardAssembler, MouseButton, RemoteEvent, Shortcut};
+use echobind_core::{
+    input::{ClipboardAssembler, MouseButton, RemoteEvent, Shortcut},
+    protocol::CursorPosition,
+};
 use std::{
     collections::HashSet,
     sync::mpsc,
@@ -39,6 +42,10 @@ fn is_modifier(code: u16) -> bool {
     (HID_LEFT_CONTROL..=HID_RIGHT_GUI).contains(&code)
 }
 
+fn is_gui(code: u16) -> bool {
+    matches!(code, HID_LEFT_GUI | HID_RIGHT_GUI)
+}
+
 pub(super) enum InjectorCommand {
     Events(Vec<RemoteEvent>),
     /// The viewer changed or left: let go of everything it held.
@@ -46,10 +53,14 @@ pub(super) enum InjectorCommand {
 }
 
 /// Starts the injector. Clipboard text copied on the host at the viewer's
-/// request goes out through `clipboard_out`.
+/// request goes out through `clipboard_out`. On hosts that do not report
+/// hardware pointer updates independently (macOS), relative moves report
+/// updated pointer coordinates through `cursor_out`.
 pub(super) fn spawn_injector(
     commands: mpsc::Receiver<InjectorCommand>,
     clipboard_out: mpsc::Sender<String>,
+    cursor_out: Option<mpsc::SyncSender<CursorPosition>>,
+    stream_dimensions: Option<(u32, u32)>,
     events: mpsc::Sender<SessionEvent>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
@@ -58,7 +69,7 @@ pub(super) fn spawn_injector(
             if let Err(reason) = platform::ensure_permission() {
                 let _ = events.send(SessionEvent::ControlUnavailable(reason));
             }
-            let mut injector = Injector::new(platform::Platform::new());
+            let mut injector = Injector::new(platform::Platform::new(stream_dimensions));
             loop {
                 let timeout = if injector.copy_watch.is_some() {
                     COPY_POLL_INTERVAL
@@ -76,6 +87,14 @@ pub(super) fn spawn_injector(
                     // The host network thread exited: sharing stopped.
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
+                if let Some(change) = injector.backend.take_block_state_change() {
+                    let _ = events.send(SessionEvent::ControlBlocked(change));
+                }
+                if let (Some(tx), Some(position)) =
+                    (&cursor_out, injector.backend.take_cursor_position())
+                {
+                    let _ = tx.try_send(position);
+                }
                 if let Some(text) = injector.poll_copy() {
                     let _ = clipboard_out.send(text);
                 }
@@ -87,14 +106,48 @@ pub(super) fn spawn_injector(
 
 /// What one platform must provide to replay a viewer's input.
 trait InputBackend {
-    fn move_pointer(&mut self, x: u16, y: u16, dragging: Option<MouseButton>);
-    fn button(&mut self, button: MouseButton, pressed: bool, click_count: i64);
-    fn scroll(&mut self, x: i16, y: i16);
+    fn move_pointer(
+        &mut self,
+        x: u16,
+        y: u16,
+        dragging: Option<MouseButton>,
+        modifiers: &HashSet<u16>,
+    );
+    fn move_delta(
+        &mut self,
+        dx: i16,
+        dy: i16,
+        dragging: Option<MouseButton>,
+        modifiers: &HashSet<u16>,
+    );
+    fn button(
+        &mut self,
+        button: MouseButton,
+        pressed: bool,
+        click_count: i64,
+        modifiers: &HashSet<u16>,
+    );
+    fn scroll(&mut self, x: i16, y: i16, modifiers: &HashSet<u16>);
     /// Presses or releases a HID key. `modifiers` lists every modifier held
     /// once the event applies; `repeat` marks a held key's repeated press.
     fn key(&mut self, code: u16, pressed: bool, repeat: bool, modifiers: &HashSet<u16>) -> bool;
     /// The modifier that drives this platform's clipboard shortcuts.
     fn command_key(&self) -> u16;
+    /// Whether releasing a lone GUI key triggers a system menu (Windows Start
+    /// menu) and should be masked during `release_all`.
+    fn masks_lone_gui_release(&self) -> bool {
+        false
+    }
+    /// Reports transitions into or out of OS-blocked input (e.g. Windows UIPI
+    /// when an elevated window has focus).
+    fn take_block_state_change(&mut self) -> Option<Option<String>> {
+        None
+    }
+    /// Returns an updated stream-space cursor position if this backend tracks
+    /// relative pointer moves without an independent cursor feed.
+    fn take_cursor_position(&mut self) -> Option<CursorPosition> {
+        None
+    }
     fn clipboard_change_count(&mut self) -> u64;
     fn clipboard_text(&mut self) -> Option<String>;
     fn set_clipboard_text(&mut self, text: &str);
@@ -103,6 +156,10 @@ trait InputBackend {
 struct Injector<B: InputBackend> {
     backend: B,
     keys: HashSet<u16>,
+    /// True once any other key was pressed while a GUI key was held, so
+    /// releasing GUI alone during `release_all` can be distinguished from a
+    /// completed chord.
+    gui_combo_used: bool,
     buttons: Vec<MouseButton>,
     pointer: (u16, u16),
     last_click: Option<(MouseButton, Instant, (u16, u16), i64)>,
@@ -115,6 +172,7 @@ impl<B: InputBackend> Injector<B> {
         Self {
             backend,
             keys: HashSet::new(),
+            gui_combo_used: false,
             buttons: Vec::new(),
             pointer: (0, 0),
             last_click: None,
@@ -127,23 +185,39 @@ impl<B: InputBackend> Injector<B> {
         match event {
             RemoteEvent::PointerMove { x, y } => {
                 self.pointer = (x, y);
+                let modifiers = self.held_modifiers();
                 self.backend
-                    .move_pointer(x, y, self.buttons.first().copied());
+                    .move_pointer(x, y, self.buttons.first().copied(), &modifiers);
+            }
+            RemoteEvent::PointerDelta { dx, dy } => {
+                if dx == 0 && dy == 0 {
+                    return;
+                }
+                if dx.abs() > 4 || dy.abs() > 4 {
+                    self.last_click = None;
+                }
+                let modifiers = self.held_modifiers();
+                self.backend
+                    .move_delta(dx, dy, self.buttons.first().copied(), &modifiers);
             }
             RemoteEvent::Button { button, pressed } => {
+                let modifiers = self.held_modifiers();
                 if pressed {
                     let click_count = self.click_count(button);
                     if !self.buttons.contains(&button) {
                         self.buttons.push(button);
                     }
-                    self.backend.button(button, true, click_count);
+                    self.backend.button(button, true, click_count, &modifiers);
                 } else if let Some(index) = self.buttons.iter().position(|held| *held == button) {
                     self.buttons.remove(index);
                     let click_count = self.last_click.map_or(1, |(.., count)| count);
-                    self.backend.button(button, false, click_count);
+                    self.backend.button(button, false, click_count, &modifiers);
                 }
             }
-            RemoteEvent::Scroll { x, y } => self.backend.scroll(x, y),
+            RemoteEvent::Scroll { x, y } => {
+                let modifiers = self.held_modifiers();
+                self.backend.scroll(x, y, &modifiers);
+            }
             RemoteEvent::Key { code, pressed } => self.key(code, pressed),
             RemoteEvent::Shortcut(shortcut) => self.shortcut(shortcut),
             RemoteEvent::ClipboardText { first, last, chunk } => {
@@ -179,6 +253,13 @@ impl<B: InputBackend> Injector<B> {
     fn key(&mut self, code: u16, pressed: bool) {
         if pressed {
             let repeat = !self.keys.insert(code);
+            if !repeat {
+                if is_gui(code) {
+                    self.gui_combo_used = self.keys.iter().any(|held| !is_gui(*held));
+                } else {
+                    self.gui_combo_used = true;
+                }
+            }
             let modifiers = self.held_modifiers();
             if !self.backend.key(code, true, repeat, &modifiers) && !repeat {
                 self.keys.remove(&code);
@@ -251,13 +332,34 @@ impl<B: InputBackend> Injector<B> {
 
     fn release_all(&mut self) {
         // Ordinary keys first, so no shortcut fires as modifiers come up.
-        let mut keys: Vec<u16> = self.keys.iter().copied().collect();
-        keys.sort_by_key(|code| is_modifier(*code));
-        for code in keys {
+        let ordinary: Vec<u16> = self
+            .keys
+            .iter()
+            .copied()
+            .filter(|code| !is_modifier(*code))
+            .collect();
+        for code in ordinary {
             self.key(code, false);
         }
+        // On Windows, releasing a lone Windows key during focus loss or
+        // disconnect opens the Start menu over fullscreen games. Mask it with
+        // Control before bringing the Windows key up.
+        let mask_gui = self.backend.masks_lone_gui_release()
+            && !self.gui_combo_used
+            && self.keys.iter().any(|code| is_gui(*code));
+        if mask_gui && !self.keys.contains(&HID_LEFT_CONTROL) {
+            self.key(HID_LEFT_CONTROL, true);
+        }
+        let mut modifiers: Vec<u16> = self.keys.iter().copied().collect();
+        // Release GUI keys before the masking Control key.
+        modifiers.sort_by_key(|code| !is_gui(*code));
+        for code in modifiers {
+            self.key(code, false);
+        }
+        self.gui_combo_used = false;
+        let empty = HashSet::new();
         for button in std::mem::take(&mut self.buttons) {
-            self.backend.button(button, false, 1);
+            self.backend.button(button, false, 1, &empty);
         }
         self.clipboard = ClipboardAssembler::default();
     }
@@ -278,49 +380,82 @@ mod platform {
 
     const XBUTTON1: u32 = 1;
     const XBUTTON2: u32 = 2;
+    /// Consecutive dropped SendInput calls before reporting UIPI / elevated
+    /// window blocking to the host UI.
+    const BLOCKED_DROP_THRESHOLD: u32 = 3;
 
     pub(super) fn ensure_permission() -> Result<(), String> {
         Ok(())
     }
 
-    pub(super) struct Platform;
+    pub(super) struct Platform {
+        consecutive_drops: u32,
+        blocked: bool,
+        pending_block_change: Option<Option<String>>,
+    }
 
     impl Platform {
-        pub(super) fn new() -> Self {
-            Self
+        pub(super) fn new(_stream_dimensions: Option<(u32, u32)>) -> Self {
+            Self {
+                consecutive_drops: 0,
+                blocked: false,
+                pending_block_change: None,
+            }
         }
-    }
 
-    fn send(input: INPUT) {
-        // Windows refuses input aimed at an elevated window or the secure
-        // desktop (UAC, the lock screen); nothing more can be done then.
-        let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
-        if sent == 0 {
-            tracing::debug!("Windows dropped an injected input event");
+        fn send(&mut self, input: INPUT) {
+            // Windows refuses input aimed at an elevated window or the secure
+            // desktop (UAC, the lock screen) when Echobind is not elevated.
+            let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+            if sent == 0 {
+                self.consecutive_drops = self.consecutive_drops.saturating_add(1);
+                if !self.blocked && self.consecutive_drops >= BLOCKED_DROP_THRESHOLD {
+                    self.blocked = true;
+                    tracing::warn!(
+                        "Windows blocked injected input (an elevated window or secure desktop has focus)"
+                    );
+                    self.pending_block_change = Some(Some(
+                        "Windows blocked remote input because an elevated window or UAC prompt has focus. Run Echobind as administrator to control elevated games or apps."
+                            .to_owned(),
+                    ));
+                }
+            } else {
+                self.consecutive_drops = 0;
+                if self.blocked {
+                    self.blocked = false;
+                    self.pending_block_change = Some(None);
+                }
+            }
         }
-    }
 
-    fn mouse(dx: i32, dy: i32, data: u32, flags: MOUSE_EVENT_FLAGS) {
-        send(INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx,
-                    dy,
-                    mouseData: data,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: 0,
+        fn mouse(&mut self, dx: i32, dy: i32, data: u32, flags: MOUSE_EVENT_FLAGS) {
+            self.send(INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx,
+                        dy,
+                        mouseData: data,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
                 },
-            },
-        });
+            });
+        }
     }
 
     impl InputBackend for Platform {
-        fn move_pointer(&mut self, x: u16, y: u16, _dragging: Option<MouseButton>) {
+        fn move_pointer(
+            &mut self,
+            x: u16,
+            y: u16,
+            _dragging: Option<MouseButton>,
+            _modifiers: &HashSet<u16>,
+        ) {
             // Absolute coordinates span the primary display, which is the
             // display the host captures.
-            mouse(
+            self.mouse(
                 i32::from(x),
                 i32::from(y),
                 0,
@@ -328,7 +463,26 @@ mod platform {
             );
         }
 
-        fn button(&mut self, button: MouseButton, pressed: bool, _click_count: i64) {
+        fn move_delta(
+            &mut self,
+            dx: i16,
+            dy: i16,
+            _dragging: Option<MouseButton>,
+            _modifiers: &HashSet<u16>,
+        ) {
+            // Pure relative motion (no MOUSEEVENTF_ABSOLUTE) produces hardware-
+            // equivalent WM_INPUT MOUSE_MOVE_RELATIVE deltas and respects
+            // ClipCursor naturally in games.
+            self.mouse(i32::from(dx), i32::from(dy), 0, MOUSEEVENTF_MOVE);
+        }
+
+        fn button(
+            &mut self,
+            button: MouseButton,
+            pressed: bool,
+            _click_count: i64,
+            _modifiers: &HashSet<u16>,
+        ) {
             let (flags, data) = match (button, pressed) {
                 (MouseButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
                 (MouseButton::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
@@ -341,17 +495,17 @@ mod platform {
                 (MouseButton::Forward, true) => (MOUSEEVENTF_XDOWN, XBUTTON2),
                 (MouseButton::Forward, false) => (MOUSEEVENTF_XUP, XBUTTON2),
             };
-            mouse(0, 0, data, flags);
+            self.mouse(0, 0, data, flags);
         }
 
-        fn scroll(&mut self, x: i16, y: i16) {
+        fn scroll(&mut self, x: i16, y: i16, _modifiers: &HashSet<u16>) {
             // A positive wheel delta scrolls up, which moves content down;
             // a positive horizontal delta scrolls right, moving content left.
             if y != 0 {
-                mouse(0, 0, i32::from(y) as u32, MOUSEEVENTF_WHEEL);
+                self.mouse(0, 0, i32::from(y) as u32, MOUSEEVENTF_WHEEL);
             }
             if x != 0 {
-                mouse(0, 0, (-i32::from(x)) as u32, MOUSEEVENTF_HWHEEL);
+                self.mouse(0, 0, (-i32::from(x)) as u32, MOUSEEVENTF_HWHEEL);
             }
         }
 
@@ -366,7 +520,7 @@ mod platform {
             if !pressed {
                 flags |= KEYEVENTF_KEYUP;
             }
-            send(INPUT {
+            self.send(INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
@@ -383,6 +537,14 @@ mod platform {
 
         fn command_key(&self) -> u16 {
             HID_LEFT_CONTROL
+        }
+
+        fn masks_lone_gui_release(&self) -> bool {
+            true
+        }
+
+        fn take_block_state_change(&mut self) -> Option<Option<String>> {
+            self.pending_block_change.take()
         }
 
         fn clipboard_change_count(&mut self) -> u64 {
@@ -480,8 +642,8 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::{
-        InputBackend, MouseButton, HID_LEFT_ALT, HID_LEFT_CONTROL, HID_LEFT_GUI, HID_LEFT_SHIFT,
-        HID_RIGHT_ALT, HID_RIGHT_CONTROL, HID_RIGHT_GUI, HID_RIGHT_SHIFT,
+        CursorPosition, InputBackend, MouseButton, HID_LEFT_ALT, HID_LEFT_CONTROL, HID_LEFT_GUI,
+        HID_LEFT_SHIFT, HID_RIGHT_ALT, HID_RIGHT_CONTROL, HID_RIGHT_GUI, HID_RIGHT_SHIFT,
     };
     use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
     use objc2_foundation::NSString;
@@ -522,6 +684,8 @@ mod platform {
     const OTHER_MOUSE_UP: u32 = 26;
     const OTHER_MOUSE_DRAGGED: u32 = 27;
     const MOUSE_EVENT_CLICK_STATE: u32 = 1;
+    const MOUSE_EVENT_DELTA_X: u32 = 4;
+    const MOUSE_EVENT_DELTA_Y: u32 = 5;
     const KEYBOARD_EVENT_AUTOREPEAT: u32 = 8;
     const SCROLL_UNIT_PIXEL: u32 = 0;
     const FLAG_SHIFT: u64 = 0x0002_0000;
@@ -535,6 +699,8 @@ mod platform {
     extern "C" {
         fn CGMainDisplayID() -> u32;
         fn CGDisplayBounds(display: u32) -> CGRect;
+        fn CGEventCreate(source: *const c_void) -> CGEventRef;
+        fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
         fn CGEventCreateMouseEvent(
             source: *const c_void,
             kind: u32,
@@ -605,15 +771,39 @@ mod platform {
     }
 
     pub(super) struct Platform {
-        position: CGPoint,
+        position: Option<CGPoint>,
+        stream_dimensions: Option<(u32, u32)>,
+        pending_cursor: Option<CursorPosition>,
         scroll_remainder: (i32, i32),
     }
 
     impl Platform {
-        pub(super) fn new() -> Self {
+        pub(super) fn new(stream_dimensions: Option<(u32, u32)>) -> Self {
             Self {
-                position: CGPoint { x: 0.0, y: 0.0 },
+                position: None,
+                stream_dimensions,
+                pending_cursor: None,
                 scroll_remainder: (0, 0),
+            }
+        }
+
+        fn current_position(&self) -> CGPoint {
+            let event = unsafe { CGEventCreate(std::ptr::null()) };
+            if !event.is_null() {
+                let point = unsafe { CGEventGetLocation(event) };
+                unsafe { CFRelease(event) };
+                return point;
+            }
+            self.position.unwrap_or(CGPoint { x: 0.0, y: 0.0 })
+        }
+
+        fn move_kind_and_button(dragging: Option<MouseButton>) -> (u32, u32) {
+            // Apps only see a drag from dragged events, not plain moves.
+            match dragging {
+                None => (MOUSE_MOVED, 0),
+                Some(MouseButton::Left) => (LEFT_MOUSE_DRAGGED, 0),
+                Some(MouseButton::Right) => (RIGHT_MOUSE_DRAGGED, 1),
+                Some(other) => (OTHER_MOUSE_DRAGGED, button_number(other)),
             }
         }
     }
@@ -653,27 +843,89 @@ mod platform {
     }
 
     impl InputBackend for Platform {
-        fn move_pointer(&mut self, x: u16, y: u16, dragging: Option<MouseButton>) {
+        fn move_pointer(
+            &mut self,
+            x: u16,
+            y: u16,
+            dragging: Option<MouseButton>,
+            modifiers: &HashSet<u16>,
+        ) {
             let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
             let scale = f64::from(u16::MAX);
-            self.position = CGPoint {
-                x: bounds.origin.x + f64::from(x) / scale * (bounds.size.width - 1.0),
-                y: bounds.origin.y + f64::from(y) / scale * (bounds.size.height - 1.0),
+            let next = CGPoint {
+                x: bounds.origin.x + f64::from(x) / scale * (bounds.size.width - 1.0).max(0.0),
+                y: bounds.origin.y + f64::from(y) / scale * (bounds.size.height - 1.0).max(0.0),
             };
-            // Apps only see a drag from dragged events, not plain moves.
-            let (kind, button) = match dragging {
-                None => (MOUSE_MOVED, 0),
-                Some(MouseButton::Left) => (LEFT_MOUSE_DRAGGED, 0),
-                Some(MouseButton::Right) => (RIGHT_MOUSE_DRAGGED, 1),
-                Some(other) => (OTHER_MOUSE_DRAGGED, button_number(other)),
-            };
+            let (dx, dy) = self.position.map_or((0, 0), |prev| {
+                (
+                    (next.x - prev.x).round() as i64,
+                    (next.y - prev.y).round() as i64,
+                )
+            });
+            self.position = Some(next);
+            let (kind, button) = Self::move_kind_and_button(dragging);
+            let mod_flags = flags(modifiers);
             post(
-                unsafe { CGEventCreateMouseEvent(std::ptr::null(), kind, self.position, button) },
-                |_| {},
+                unsafe { CGEventCreateMouseEvent(std::ptr::null(), kind, next, button) },
+                |event| unsafe {
+                    CGEventSetFlags(event, mod_flags);
+                    CGEventSetIntegerValueField(event, MOUSE_EVENT_DELTA_X, dx);
+                    CGEventSetIntegerValueField(event, MOUSE_EVENT_DELTA_Y, dy);
+                },
             );
         }
 
-        fn button(&mut self, button: MouseButton, pressed: bool, click_count: i64) {
+        fn move_delta(
+            &mut self,
+            dx: i16,
+            dy: i16,
+            dragging: Option<MouseButton>,
+            modifiers: &HashSet<u16>,
+        ) {
+            let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+            let current = self.current_position();
+            let max_x = bounds.origin.x + (bounds.size.width - 1.0).max(0.0);
+            let max_y = bounds.origin.y + (bounds.size.height - 1.0).max(0.0);
+            let next = CGPoint {
+                x: (current.x + f64::from(dx)).clamp(bounds.origin.x, max_x),
+                y: (current.y + f64::from(dy)).clamp(bounds.origin.y, max_y),
+            };
+            self.position = Some(next);
+            let (kind, button) = Self::move_kind_and_button(dragging);
+            let mod_flags = flags(modifiers);
+            post(
+                unsafe { CGEventCreateMouseEvent(std::ptr::null(), kind, next, button) },
+                |event| unsafe {
+                    CGEventSetFlags(event, mod_flags);
+                    CGEventSetIntegerValueField(event, MOUSE_EVENT_DELTA_X, i64::from(dx));
+                    CGEventSetIntegerValueField(event, MOUSE_EVENT_DELTA_Y, i64::from(dy));
+                },
+            );
+            if let Some((width, height)) = self.stream_dimensions {
+                if bounds.size.width > 0.0 && bounds.size.height > 0.0 {
+                    let norm_x = ((next.x - bounds.origin.x) / bounds.size.width).clamp(0.0, 1.0);
+                    let norm_y = ((next.y - bounds.origin.y) / bounds.size.height).clamp(0.0, 1.0);
+                    self.pending_cursor = Some(CursorPosition {
+                        x: (norm_x * f64::from(width)).round() as i32,
+                        y: (norm_y * f64::from(height)).round() as i32,
+                        visible: true,
+                    });
+                }
+            }
+        }
+
+        fn button(
+            &mut self,
+            button: MouseButton,
+            pressed: bool,
+            click_count: i64,
+            modifiers: &HashSet<u16>,
+        ) {
+            let position = self.position.unwrap_or_else(|| {
+                let current = self.current_position();
+                self.position = Some(current);
+                current
+            });
             let kind = match (button, pressed) {
                 (MouseButton::Left, true) => LEFT_MOUSE_DOWN,
                 (MouseButton::Left, false) => LEFT_MOUSE_UP,
@@ -682,22 +934,24 @@ mod platform {
                 (_, true) => OTHER_MOUSE_DOWN,
                 (_, false) => OTHER_MOUSE_UP,
             };
+            let mod_flags = flags(modifiers);
             post(
                 unsafe {
                     CGEventCreateMouseEvent(
                         std::ptr::null(),
                         kind,
-                        self.position,
+                        position,
                         button_number(button),
                     )
                 },
                 |event| unsafe {
+                    CGEventSetFlags(event, mod_flags);
                     CGEventSetIntegerValueField(event, MOUSE_EVENT_CLICK_STATE, click_count);
                 },
             );
         }
 
-        fn scroll(&mut self, x: i16, y: i16) {
+        fn scroll(&mut self, x: i16, y: i16, modifiers: &HashSet<u16>) {
             // Accumulate units so slow trackpad motion isn't rounded away.
             let x = self.scroll_remainder.0 + i32::from(x) * PIXELS_PER_NOTCH;
             let y = self.scroll_remainder.1 + i32::from(y) * PIXELS_PER_NOTCH;
@@ -706,14 +960,21 @@ mod platform {
             if x == 0 && y == 0 {
                 return;
             }
+            let mod_flags = flags(modifiers);
             // Positive wheel 1 scrolls up and positive wheel 2 left, both of
             // which move the content the way the viewer's delta does.
             post(
                 unsafe {
                     CGEventCreateScrollWheelEvent2(std::ptr::null(), SCROLL_UNIT_PIXEL, 2, y, x, 0)
                 },
-                |_| {},
+                |event| unsafe {
+                    CGEventSetFlags(event, mod_flags);
+                },
             );
+        }
+
+        fn take_cursor_position(&mut self) -> Option<CursorPosition> {
+            self.pending_cursor.take()
         }
 
         fn key(
@@ -846,15 +1107,16 @@ mod platform {
     pub(super) struct Platform;
 
     impl Platform {
-        pub(super) fn new() -> Self {
+        pub(super) fn new(_stream_dimensions: Option<(u32, u32)>) -> Self {
             Self
         }
     }
 
     impl InputBackend for Platform {
-        fn move_pointer(&mut self, _: u16, _: u16, _: Option<MouseButton>) {}
-        fn button(&mut self, _: MouseButton, _: bool, _: i64) {}
-        fn scroll(&mut self, _: i16, _: i16) {}
+        fn move_pointer(&mut self, _: u16, _: u16, _: Option<MouseButton>, _: &HashSet<u16>) {}
+        fn move_delta(&mut self, _: i16, _: i16, _: Option<MouseButton>, _: &HashSet<u16>) {}
+        fn button(&mut self, _: MouseButton, _: bool, _: i64, _: &HashSet<u16>) {}
+        fn scroll(&mut self, _: i16, _: i16, _: &HashSet<u16>) {}
         fn key(&mut self, _: u16, _: bool, _: bool, _: &HashSet<u16>) -> bool {
             false
         }
@@ -881,17 +1143,39 @@ mod tests {
         log: Vec<String>,
         clipboard: String,
         change_count: u64,
+        mask_lone_gui: bool,
     }
 
     impl InputBackend for Recorder {
-        fn move_pointer(&mut self, x: u16, y: u16, dragging: Option<MouseButton>) {
+        fn move_pointer(
+            &mut self,
+            x: u16,
+            y: u16,
+            dragging: Option<MouseButton>,
+            _: &HashSet<u16>,
+        ) {
             self.log.push(format!("move {x} {y} {dragging:?}"));
         }
-        fn button(&mut self, button: MouseButton, pressed: bool, click_count: i64) {
+        fn move_delta(
+            &mut self,
+            dx: i16,
+            dy: i16,
+            dragging: Option<MouseButton>,
+            _: &HashSet<u16>,
+        ) {
+            self.log.push(format!("delta {dx} {dy} {dragging:?}"));
+        }
+        fn button(
+            &mut self,
+            button: MouseButton,
+            pressed: bool,
+            click_count: i64,
+            _: &HashSet<u16>,
+        ) {
             self.log
                 .push(format!("{button:?} {pressed} x{click_count}"));
         }
-        fn scroll(&mut self, x: i16, y: i16) {
+        fn scroll(&mut self, x: i16, y: i16, _: &HashSet<u16>) {
             self.log.push(format!("scroll {x} {y}"));
         }
         fn key(&mut self, code: u16, pressed: bool, repeat: bool, _: &HashSet<u16>) -> bool {
@@ -902,6 +1186,9 @@ mod tests {
         }
         fn command_key(&self) -> u16 {
             HID_LEFT_CONTROL
+        }
+        fn masks_lone_gui_release(&self) -> bool {
+            self.mask_lone_gui
         }
         fn clipboard_change_count(&mut self) -> u64 {
             self.change_count
@@ -1016,6 +1303,49 @@ mod tests {
                 "Left true x3",
                 "Left false x3",
             ]
+        );
+    }
+
+    #[test]
+    fn relative_pointer_deltas_forward_drag_and_reset_double_clicks() {
+        let mut injector = Injector::new(Recorder::default());
+        injector.apply(RemoteEvent::Button {
+            button: MouseButton::Left,
+            pressed: true,
+        });
+        injector.apply(RemoteEvent::PointerDelta { dx: 12, dy: -8 });
+        injector.apply(RemoteEvent::PointerDelta { dx: 0, dy: 0 });
+        injector.apply(RemoteEvent::Button {
+            button: MouseButton::Left,
+            pressed: false,
+        });
+        injector.apply(RemoteEvent::Button {
+            button: MouseButton::Left,
+            pressed: true,
+        });
+        assert_eq!(
+            injector.backend.log,
+            [
+                "Left true x1",
+                "delta 12 -8 Some(Left)",
+                "Left false x1",
+                "Left true x1",
+            ]
+        );
+    }
+
+    #[test]
+    fn release_all_masks_lone_gui_key_on_windows_to_avoid_start_menu() {
+        let mut injector = Injector::new(Recorder {
+            mask_lone_gui: true,
+            ..Recorder::default()
+        });
+        injector.apply(key(HID_LEFT_GUI, true));
+        injector.backend.log.clear();
+        injector.release_all();
+        assert_eq!(
+            injector.backend.log,
+            ["key 0xe0 down", "key 0xe3 up", "key 0xe0 up"]
         );
     }
 }

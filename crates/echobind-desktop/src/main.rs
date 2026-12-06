@@ -1,6 +1,8 @@
 mod app;
 mod icons;
+mod launch;
 mod presence;
+mod repaint;
 mod saved;
 mod session;
 mod theme;
@@ -13,6 +15,14 @@ mod widgets;
 
 fn main() -> eframe::Result {
     tracing_subscriber::fmt::init();
+
+    let launch_config = match launch::LaunchConfig::from_env_args() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("echobind-desktop: {error}");
+            std::process::exit(2);
+        }
+    };
 
     let wgpu_options =
         eframe::WgpuConfiguration::default().with_surface_config(eframe::SurfaceConfig {
@@ -43,6 +53,11 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Echobind",
         options,
-        Box::new(|creation_context| Ok(Box::new(app::EchobindApp::new(creation_context)))),
+        Box::new(move |creation_context| {
+            Ok(Box::new(app::EchobindApp::new_with_launch(
+                creation_context,
+                launch_config,
+            )))
+        }),
     )
 }

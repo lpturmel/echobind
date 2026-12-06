@@ -115,6 +115,8 @@ pub fn exec(cmd: &RecordCmd) -> Result<()> {
         }),
         video: None,
         remote_control: false,
+        relative_pointer: false,
+        host_os: None,
     })?;
     let mut config_packet = Vec::new();
     Packet::Config(&config_data).encode(&mut config_packet);

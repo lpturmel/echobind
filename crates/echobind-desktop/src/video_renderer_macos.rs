@@ -50,16 +50,16 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    // NVENC H.264 and VideoToolbox use limited-range BT.709 for this path.
+    // NVENC and VideoToolbox use limited-range BT.709 for this path.
     let y_sample = textureSample(y_plane, video_sampler, input.uv).r;
-    let chroma = textureSample(uv_plane, video_sampler, input.uv).rg - vec2<f32>(0.5);
+    let chroma = textureSample(uv_plane, video_sampler, input.uv).rg - vec2<f32>(128.0 / 255.0);
     let y = max(0.0, (y_sample - 16.0 / 255.0) * (255.0 / 219.0));
     let rgb = vec3<f32>(
         y + 1.792741 * chroma.y,
         y - 0.213249 * chroma.x - 0.532909 * chroma.y,
         y + 2.112402 * chroma.x,
     );
-    return vec4<f32>(rgb, 1.0);
+    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 "#;
 

@@ -10,7 +10,7 @@ use echobind_core::{
         MAX_DATAGRAM_SIZE, STANDARD_DATAGRAM_SIZE,
     },
     video::{fragment_video_frame_with_datagram_size, VideoFrame, VideoReassembler},
-    AudioConfig, FrameRate as SessionFrameRate, SessionConfig, VideoCodec, VideoConfig,
+    AudioConfig, FrameRate as SessionFrameRate, HostOs, SessionConfig, VideoCodec, VideoConfig,
 };
 use openh264::{
     decoder::Decoder,
@@ -31,7 +31,7 @@ use std::{
     io,
     net::{SocketAddr, UdpSocket},
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
         mpsc, Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
@@ -74,13 +74,16 @@ mod hardware_macos;
 #[path = "hardware_windows.rs"]
 mod hardware_windows;
 
-const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a host restores a returning viewer without asking for approval.
 pub const RECONNECT_GRACE: Duration = Duration::from_secs(30);
 /// A viewer that hears nothing from the host for this long starts
 /// reconnecting. The host waits longer before it drops the viewer, so the
 /// first Hellos of a reconnect usually find the viewer's slot still held.
-const HOST_SILENCE_TIMEOUT: Duration = Duration::from_secs(5);
+const HOST_SILENCE_TIMEOUT: Duration = Duration::from_secs(8);
+/// A connected viewer requires sustained ICMP port-closed replies before
+/// treating the host as gone, avoiding disconnects from transient NIC hiccups.
+const PORT_CLOSED_CONFIRM_AFTER: Duration = Duration::from_secs(2);
 /// A viewer gives up reconnecting once the host would no longer restore it
 /// without a fresh approval.
 const RECONNECT_WINDOW: Duration = RECONNECT_GRACE;
@@ -94,19 +97,21 @@ const SOCKET_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const SOCKET_TIMEOUT: Duration = Duration::from_millis(20);
 const VIDEO_SOCKET_WRITE_TIMEOUT: Duration = Duration::from_millis(5);
 const VIDEO_REASSEMBLY_AGE: Duration = Duration::from_millis(100);
-const VIDEO_DECODE_QUEUE_CAPACITY: usize = 2;
-const VIDEO_REORDER_WINDOW: usize = 2;
-pub(super) const VIDEO_STALE_AGE: Duration = Duration::from_millis(50);
+// Must absorb a ~90 ms VideoToolbox hardware session cold-start at 100-120 FPS
+// (~10-12 frames) without overflowing into an IDR recovery storm. Steady-state
+// queue depth stays at 0-1 frames because hardware decode outpaces frame rate.
+const VIDEO_DECODE_QUEUE_CAPACITY: usize = 24;
+const VIDEO_REORDER_WINDOW: usize = 4;
 pub(super) const VIDEO_SEND_STALE_AGE: Duration = Duration::from_millis(50);
-const CLIENT_SOCKET_BUFFER_SIZE: usize = 8 * 1024 * 1024;
-const HOST_SOCKET_BUFFER_SIZE: usize = 4 * 1024 * 1024;
+const CLIENT_SOCKET_BUFFER_SIZE: usize = 16 * 1024 * 1024;
+const HOST_SOCKET_BUFFER_SIZE: usize = 8 * 1024 * 1024;
 const HELLO_INTERVAL: Duration = Duration::from_millis(400);
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(500);
 const KEYFRAME_REQUEST_LOG_INTERVAL: Duration = Duration::from_secs(1);
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-const VIDEO_PACING_RATE_MULTIPLIER: u64 = 4;
+const VIDEO_PACING_RATE_MULTIPLIER: u64 = 3;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-const VIDEO_PACING_BATCH_BYTES: usize = 16 * STANDARD_DATAGRAM_SIZE;
+const VIDEO_PACING_BATCH_BYTES: usize = 8 * STANDARD_DATAGRAM_SIZE;
 #[cfg(target_os = "macos")]
 const VIDEO_PACING_SLEEP_GUARD: Duration = Duration::from_micros(500);
 #[cfg(target_os = "windows")]
@@ -392,12 +397,53 @@ struct DecodeQueueState {
     generation: u64,
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+pub(super) fn codec_from_atomic(value: u8) -> VideoCodec {
+    match value {
+        1 => VideoCodec::H265,
+        _ => VideoCodec::H264,
+    }
+}
+
+pub(super) fn codec_to_atomic(codec: VideoCodec) -> u8 {
+    match codec {
+        VideoCodec::H265 => 1,
+        _ => 0,
+    }
+}
+
+fn codec_env_forces_h264() -> bool {
+    std::env::var("ECHOBIND_CODEC").is_ok_and(|value| value.eq_ignore_ascii_case("h264"))
+}
+
+fn host_supports_hevc() -> bool {
+    cfg!(target_os = "windows") && !codec_env_forces_h264()
+}
+
+fn client_supports_hevc() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        decoder_macos::supports_hardware_hevc() && !codec_env_forces_h264()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+fn negotiated_codec(host_hevc: bool, client_hevc: bool, video: bool) -> VideoCodec {
+    if video && host_hevc && client_hevc {
+        VideoCodec::H265
+    } else {
+        VideoCodec::H264
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DecodeQueuePush {
     Queued,
     WaitingForKeyframe,
     Overflowed,
-    Stale,
 }
 
 impl DecodeQueue {
@@ -408,9 +454,6 @@ impl DecodeQueue {
     }
 
     fn push(&self, frame: ReceivedVideoFrame) -> DecodeQueuePush {
-        if frame.received_at.elapsed() > VIDEO_STALE_AGE {
-            return DecodeQueuePush::Stale;
-        }
         let (lock, ready) = &*self.inner;
         let mut state = lock.lock().unwrap();
         if state.waiting_for_keyframe && !frame.frame.is_keyframe {
@@ -502,6 +545,9 @@ pub enum SessionEvent {
     /// The host offers remote control, but this computer won't accept
     /// injected input yet.
     ControlUnavailable(String),
+    /// Remote input is currently blocked by the host OS (e.g. an elevated
+    /// window or UAC prompt on Windows), or `None` once input flows again.
+    ControlBlocked(Option<String>),
     Stats(ServerStats),
     ServerStats(ServerStats),
     ClientStats {
@@ -543,6 +589,36 @@ pub enum ControlInput {
     Paste(String),
 }
 
+fn current_host_os() -> Option<HostOs> {
+    if cfg!(target_os = "windows") {
+        Some(HostOs::Windows)
+    } else if cfg!(target_os = "macos") {
+        Some(HostOs::MacOs)
+    } else if cfg!(target_os = "linux") {
+        Some(HostOs::Linux)
+    } else {
+        None
+    }
+}
+
+fn host_os_to_atomic(os: Option<HostOs>) -> u8 {
+    match os {
+        None => 0,
+        Some(HostOs::Windows) => 1,
+        Some(HostOs::MacOs) => 2,
+        Some(HostOs::Linux) => 3,
+    }
+}
+
+fn host_os_from_atomic(value: u8) -> Option<HostOs> {
+    match value {
+        1 => Some(HostOs::Windows),
+        2 => Some(HostOs::MacOs),
+        3 => Some(HostOs::Linux),
+        _ => None,
+    }
+}
+
 /// A viewer's outgoing remote-control stream. The UI thread queues and sends
 /// input itself, so a key press never waits for the network thread's next
 /// wake-up; the network thread handles acknowledgements and resends.
@@ -552,6 +628,10 @@ struct InputLink {
     sender: Mutex<EventSender>,
     /// The host accepted this viewer and allows remote control.
     enabled: AtomicBool,
+    /// The host accepts `RemoteEvent::PointerDelta` for pointer-locked games.
+    relative_pointer: AtomicBool,
+    /// The host's operating system, when advertised in `SessionConfig`.
+    host_os: AtomicU8,
 }
 
 impl InputLink {
@@ -608,6 +688,7 @@ impl InputLink {
     /// thing once the host accepts this viewer again.
     fn suspend(&self) {
         self.enabled.store(false, Ordering::Release);
+        self.relative_pointer.store(false, Ordering::Release);
         self.sender.lock().unwrap().discard();
     }
 }
@@ -639,29 +720,39 @@ struct HostPeers {
     epoch: Arc<AtomicU64>,
 }
 
-/// A host's remote-control plumbing: events for the injector thread, and
-/// text it copied for the viewer.
+/// A host's remote-control plumbing: events for the injector thread, text it
+/// copied for the viewer, and (on macOS) relative-move cursor updates.
 struct HostControl {
     injector: mpsc::Sender<remote_input::InjectorCommand>,
     clipboard: mpsc::Receiver<String>,
+    cursor: Option<mpsc::Receiver<CursorPosition>>,
 }
 
 /// The serialized session configs a host offers, chosen per viewer.
 struct HostConfigs {
-    standard: Vec<u8>,
-    jumbo: Vec<u8>,
+    h264_standard: Vec<u8>,
+    h264_jumbo: Vec<u8>,
+    hevc_standard: Vec<u8>,
+    hevc_jumbo: Vec<u8>,
     audio_only: Vec<u8>,
     video: bool,
+    hevc: bool,
 }
 
 impl HostConfigs {
-    fn for_viewer(&self, datagram_size: usize, video: bool) -> &[u8] {
+    fn for_viewer(&self, datagram_size: usize, codec: VideoCodec, video: bool) -> &[u8] {
         if !video {
             &self.audio_only
+        } else if codec == VideoCodec::H265 && self.hevc {
+            if datagram_size == JUMBO_DATAGRAM_SIZE {
+                &self.hevc_jumbo
+            } else {
+                &self.hevc_standard
+            }
         } else if datagram_size == JUMBO_DATAGRAM_SIZE {
-            &self.jumbo
+            &self.h264_jumbo
         } else {
-            &self.standard
+            &self.h264_standard
         }
     }
 }
@@ -726,6 +817,8 @@ impl DesktopSession {
         let peer_epoch = Arc::new(AtomicU64::new(0));
         let force_keyframe = Arc::new(AtomicBool::new(true));
         let active_datagram_size = Arc::new(AtomicUsize::new(STANDARD_DATAGRAM_SIZE));
+        let active_codec = Arc::new(AtomicU8::new(codec_to_atomic(VideoCodec::H264)));
+        let active_multi_fec = Arc::new(AtomicBool::new(false));
         let latest_frame = Arc::new(Mutex::new(None));
         let (event_tx, event_rx) = mpsc::channel();
         let (command_tx, command_rx) = mpsc::channel();
@@ -753,39 +846,63 @@ impl DesktopSession {
                 datagram_size: STANDARD_DATAGRAM_SIZE as u16,
             }),
             remote_control,
+            relative_pointer: remote_control,
+            host_os: current_host_os(),
         };
         let serialize = |config: &SessionConfig| {
             serde_json::to_vec(config)
                 .map_err(|error| format!("Unable to serialize session config: {error}"))
         };
-        let mut jumbo_config = session_config.clone();
-        if let Some(video) = jumbo_config.video.as_mut() {
+        let mut h264_jumbo_config = session_config.clone();
+        if let Some(video) = h264_jumbo_config.video.as_mut() {
+            video.datagram_size = JUMBO_DATAGRAM_SIZE as u16;
+        }
+        let mut hevc_standard_config = session_config.clone();
+        if let Some(video) = hevc_standard_config.video.as_mut() {
+            video.codec = VideoCodec::H265;
+        }
+        let mut hevc_jumbo_config = hevc_standard_config.clone();
+        if let Some(video) = hevc_jumbo_config.video.as_mut() {
             video.datagram_size = JUMBO_DATAGRAM_SIZE as u16;
         }
         let audio_only_config = SessionConfig {
             audio: session_config.audio.clone(),
             video: None,
             remote_control: false,
+            relative_pointer: false,
+            host_os: current_host_os(),
         };
         let configs = HostConfigs {
-            standard: serialize(&session_config)?,
-            jumbo: serialize(&jumbo_config)?,
+            h264_standard: serialize(&session_config)?,
+            h264_jumbo: serialize(&h264_jumbo_config)?,
+            hevc_standard: serialize(&hevc_standard_config)?,
+            hevc_jumbo: serialize(&hevc_jumbo_config)?,
             audio_only: serialize(&audio_only_config)?,
             video,
+            hevc: host_supports_hevc(),
         };
 
         let mut control_handles = Vec::new();
         let control = remote_control.then(|| {
             let (injector_tx, injector_rx) = mpsc::channel();
             let (clipboard_tx, clipboard_rx) = mpsc::channel();
+            let (cursor_tx, cursor_rx) = if cfg!(target_os = "macos") {
+                let (tx, rx) = mpsc::sync_channel(1);
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
             control_handles.push(remote_input::spawn_injector(
                 injector_rx,
                 clipboard_tx,
+                cursor_tx,
+                dimensions,
                 event_tx.clone(),
             ));
             HostControl {
                 injector: injector_tx,
                 clipboard: clipboard_rx,
+                cursor: cursor_rx,
             }
         });
         let network_handle = spawn_host_network(
@@ -802,6 +919,8 @@ impl DesktopSession {
             configs,
             jumbo_datagrams,
             active_datagram_size.clone(),
+            active_codec.clone(),
+            active_multi_fec.clone(),
             pending_server_stats.clone(),
             trusted,
             control,
@@ -852,6 +971,8 @@ impl DesktopSession {
                     width,
                     height,
                     active_datagram_size.clone(),
+                    active_codec.clone(),
+                    active_multi_fec.clone(),
                     pending_server_stats.clone(),
                 );
                 (None::<CaptureSlot>, vec![hardware_handle])
@@ -938,6 +1059,7 @@ impl DesktopSession {
         let decode_queue = DecodeQueue::new();
         let metrics = Arc::new(ClientMetrics::default());
         let decoder_needs_keyframe = Arc::new(AtomicBool::new(true));
+        let active_codec = Arc::new(AtomicU8::new(codec_to_atomic(VideoCodec::H264)));
         let (event_tx, event_rx) = mpsc::channel();
         let (audio_command_tx, audio_command_rx) = mpsc::channel();
         let volume = audio::AudioGain::new(volume);
@@ -949,6 +1071,8 @@ impl DesktopSession {
             ),
             sender: Mutex::new(EventSender::new()),
             enabled: AtomicBool::new(false),
+            relative_pointer: AtomicBool::new(false),
+            host_os: AtomicU8::new(0),
         });
         let network_handle = spawn_client_network(
             socket,
@@ -957,6 +1081,7 @@ impl DesktopSession {
             decode_queue.clone(),
             metrics.clone(),
             decoder_needs_keyframe.clone(),
+            active_codec.clone(),
             event_tx.clone(),
             frame_notifier.clone(),
             audio_output_device,
@@ -972,6 +1097,7 @@ impl DesktopSession {
             latest_frame.clone(),
             metrics,
             decoder_needs_keyframe,
+            active_codec,
             event_tx,
             frame_notifier,
         );
@@ -1001,6 +1127,20 @@ impl DesktopSession {
         self.input
             .as_ref()
             .is_some_and(|input| input.enabled.load(Ordering::Acquire))
+    }
+
+    /// Whether the host supports relative pointer deltas (`PointerDelta`).
+    pub fn relative_pointer(&self) -> bool {
+        self.input
+            .as_ref()
+            .is_some_and(|input| input.relative_pointer.load(Ordering::Acquire))
+    }
+
+    /// The host's operating system, once reported in `SessionConfig`.
+    pub fn host_os(&self) -> Option<HostOs> {
+        self.input
+            .as_ref()
+            .and_then(|input| host_os_from_atomic(input.host_os.load(Ordering::Acquire)))
     }
 
     /// Forwards a viewer's input to the host, if it allows remote control.
@@ -1076,12 +1216,58 @@ fn open_client_socket(server_addr: SocketAddr) -> Result<UdpSocket, String> {
 
 fn configure_socket_buffers(socket: &UdpSocket, requested_size: usize) -> Result<(), String> {
     let socket_ref = SockRef::from(socket);
-    socket_ref
-        .set_recv_buffer_size(requested_size)
-        .map_err(|error| format!("Unable to enlarge UDP receive buffer: {error}"))?;
-    socket_ref
-        .set_send_buffer_size(requested_size)
-        .map_err(|error| format!("Unable to enlarge UDP send buffer: {error}"))?;
+    let candidates = [
+        requested_size,
+        8 * 1024 * 1024,
+        4 * 1024 * 1024,
+        2 * 1024 * 1024,
+        1024 * 1024,
+    ];
+    let mut last_recv_error = None;
+    for size in candidates {
+        if size > requested_size {
+            continue;
+        }
+        match socket_ref.set_recv_buffer_size(size) {
+            Ok(()) => {
+                if size < requested_size {
+                    debug!(
+                        "UDP receive buffer capped by OS at {} bytes (requested {})",
+                        size, requested_size
+                    );
+                }
+                last_recv_error = None;
+                break;
+            }
+            Err(error) => last_recv_error = Some(error),
+        }
+    }
+    if let Some(error) = last_recv_error {
+        return Err(format!("Unable to enlarge UDP receive buffer: {error}"));
+    }
+
+    let mut last_send_error = None;
+    for size in candidates {
+        if size > requested_size {
+            continue;
+        }
+        match socket_ref.set_send_buffer_size(size) {
+            Ok(()) => {
+                if size < requested_size {
+                    debug!(
+                        "UDP send buffer capped by OS at {} bytes (requested {})",
+                        size, requested_size
+                    );
+                }
+                last_send_error = None;
+                break;
+            }
+            Err(error) => last_send_error = Some(error),
+        }
+    }
+    if let Some(error) = last_send_error {
+        return Err(format!("Unable to enlarge UDP send buffer: {error}"));
+    }
     Ok(())
 }
 
@@ -1172,19 +1358,40 @@ fn replace_active_peer(
     previous
 }
 
+/// Capabilities folded across a viewer's Hellos (identified, legacy, and
+/// extended).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingCapabilities {
+    max_datagram_size: usize,
+    video: bool,
+    supports_hevc: bool,
+    supports_multi_fec: bool,
+}
+
 /// Folds a pending viewer's latest Hello into what it asked for earlier. The
-/// largest advertised datagram wins, and one audio-only request is enough to
-/// keep video off, since viewers also send a legacy Hello without the flag.
+/// largest advertised datagram and capability bits win, and one audio-only
+/// request is enough to keep video off, since viewers also send a legacy Hello
+/// without the flag.
 fn merge_pending_hello(
-    previous: Option<(usize, bool)>,
+    previous: Option<PendingCapabilities>,
     advertised: usize,
     video: bool,
-) -> (usize, bool) {
+    supports_hevc: bool,
+    supports_multi_fec: bool,
+) -> PendingCapabilities {
     match previous {
-        Some((previous_max, previous_video)) => {
-            (previous_max.max(advertised), previous_video && video)
-        }
-        None => (advertised, video),
+        Some(prev) => PendingCapabilities {
+            max_datagram_size: prev.max_datagram_size.max(advertised),
+            video: prev.video && video,
+            supports_hevc: prev.supports_hevc || supports_hevc,
+            supports_multi_fec: prev.supports_multi_fec || supports_multi_fec,
+        },
+        None => PendingCapabilities {
+            max_datagram_size: advertised,
+            video,
+            supports_hevc,
+            supports_multi_fec,
+        },
     }
 }
 
@@ -1209,6 +1416,8 @@ fn spawn_host_network(
     configs: HostConfigs,
     jumbo_requested: bool,
     active_datagram_size: Arc<AtomicUsize>,
+    active_codec: Arc<AtomicU8>,
+    active_multi_fec: Arc<AtomicBool>,
     pending_server_stats: PendingServerStats,
     trusted: TrustedIds,
     control: Option<HostControl>,
@@ -1223,10 +1432,12 @@ fn spawn_host_network(
         let mut control_packet = Vec::with_capacity(STANDARD_DATAGRAM_SIZE);
         let mut control_epoch = peers.epoch.load(Ordering::Acquire);
         let mut last_socket_error_log = None::<Instant>;
-        // (peer, advertised datagram size, receives video, identity)
-        let mut pending_peer = None::<(SocketAddr, usize, bool, Option<ViewerId>)>;
+        // (peer, folded capabilities, identity)
+        let mut pending_peer = None::<(SocketAddr, PendingCapabilities, Option<ViewerId>)>;
         let mut last_seen = None::<Instant>;
-        let mut reconnect_peer = None::<(SocketAddr, usize, bool, Option<ViewerId>, Instant)>;
+        // (peer, datagram_size, video, codec, multi_fec, viewer, since)
+        let mut reconnect_peer =
+            None::<(SocketAddr, usize, bool, VideoCodec, bool, Option<ViewerId>, Instant)>;
         let mut active_video = false;
         let mut active_viewer = None::<ViewerId>;
         let mut keyframe_requests = 0_u64;
@@ -1238,19 +1449,26 @@ fn spawn_host_network(
                     HostCommand::Accept(peer)
                         if pending_peer.is_some_and(|(pending, ..)| pending == peer) =>
                     {
-                        let (_, client_max, video, viewer) =
+                        let (_, caps, viewer) =
                             pending_peer.expect("the pending peer was just matched");
-                        let datagram_size =
-                            negotiated_datagram_size(jumbo_requested, client_max, video);
+                        let datagram_size = negotiated_datagram_size(
+                            jumbo_requested,
+                            caps.max_datagram_size,
+                            caps.video,
+                        );
+                        let codec = negotiated_codec(configs.hevc, caps.supports_hevc, caps.video);
+                        let multi_fec = caps.video && caps.supports_multi_fec;
                         active_datagram_size.store(datagram_size, Ordering::Release);
-                        replace_active_peer(&peers, Some((peer, video)));
-                        active_video = video;
+                        active_codec.store(codec_to_atomic(codec), Ordering::Release);
+                        active_multi_fec.store(multi_fec, Ordering::Release);
+                        replace_active_peer(&peers, Some((peer, caps.video)));
+                        active_video = caps.video;
                         active_viewer = viewer;
                         pending_peer = None;
                         reconnect_peer = None;
                         last_seen = Some(Instant::now());
                         force_keyframe.store(true, Ordering::Relaxed);
-                        Packet::Config(configs.for_viewer(datagram_size, video))
+                        Packet::Config(configs.for_viewer(datagram_size, codec, caps.video))
                             .encode(&mut response);
                         if let Err(error) = socket.send_to(&response, peer) {
                             let _ = events.send(SessionEvent::Error(format!(
@@ -1259,7 +1477,7 @@ fn spawn_host_network(
                             replace_active_peer(&peers, None);
                         } else {
                             let _ = events.send(SessionEvent::Connected(peer));
-                            let _ = events.send(SessionEvent::PeerMedia { video });
+                            let _ = events.send(SessionEvent::PeerMedia { video: caps.video });
                             let _ =
                                 events.send(SessionEvent::TransportConfigured { datagram_size });
                             if let Some(viewer) = viewer {
@@ -1305,6 +1523,8 @@ fn spawn_host_network(
                     match packet {
                         Packet::Hello {
                             audio_only,
+                            supports_hevc,
+                            supports_multi_fec,
                             viewer_id,
                             ..
                         } if current_peer == Some(peer) => {
@@ -1315,6 +1535,9 @@ fn spawn_host_network(
                                 active_viewer = Some(viewer);
                                 let _ = events.send(SessionEvent::ViewerIdentity(viewer));
                             }
+                            if active_video && supports_multi_fec {
+                                active_multi_fec.store(true, Ordering::Release);
+                            }
                             // Viewers send a legacy Hello alongside the one that
                             // carries their request, so an audio-only request
                             // sticks: it can downgrade video but never upgrade.
@@ -1323,19 +1546,36 @@ fn spawn_host_network(
                                 replace_active_peer(&peers, Some((peer, false)));
                                 active_datagram_size
                                     .store(STANDARD_DATAGRAM_SIZE, Ordering::Release);
+                                active_codec
+                                    .store(codec_to_atomic(VideoCodec::H264), Ordering::Release);
+                                active_multi_fec.store(false, Ordering::Release);
                                 let _ = events.send(SessionEvent::PeerMedia { video: false });
                                 let _ = events.send(SessionEvent::TransportConfigured {
                                     datagram_size: STANDARD_DATAGRAM_SIZE,
                                 });
+                            } else if active_video && supports_hevc && configs.hevc {
+                                let previous =
+                                    codec_from_atomic(active_codec.load(Ordering::Acquire));
+                                if previous != VideoCodec::H265 {
+                                    active_codec.store(
+                                        codec_to_atomic(VideoCodec::H265),
+                                        Ordering::Release,
+                                    );
+                                    replace_active_peer(&peers, Some((peer, true)));
+                                    force_keyframe.store(true, Ordering::Release);
+                                }
                             }
                             let datagram_size = active_datagram_size.load(Ordering::Acquire);
-                            Packet::Config(configs.for_viewer(datagram_size, active_video))
+                            let codec = codec_from_atomic(active_codec.load(Ordering::Acquire));
+                            Packet::Config(configs.for_viewer(datagram_size, codec, active_video))
                                 .encode(&mut response);
                             let _ = socket.send_to(&response, peer);
                         }
                         Packet::Hello {
                             max_datagram_size,
                             audio_only,
+                            supports_hevc,
+                            supports_multi_fec,
                             viewer_id,
                         } if current_peer.is_some_and(|current| {
                             current != peer && current.ip() == peer.ip()
@@ -1350,14 +1590,17 @@ fn spawn_host_network(
                             let video = configs.video && !audio_only;
                             let datagram_size =
                                 negotiated_datagram_size(jumbo_requested, client_max, video);
+                            let codec = negotiated_codec(configs.hevc, supports_hevc, video);
                             active_datagram_size.store(datagram_size, Ordering::Release);
+                            active_codec.store(codec_to_atomic(codec), Ordering::Release);
+                            active_multi_fec.store(video && supports_multi_fec, Ordering::Release);
                             replace_active_peer(&peers, Some((peer, video)));
                             active_video = video;
                             active_viewer = viewer_id;
                             last_seen = Some(Instant::now());
                             reconnect_peer = None;
                             force_keyframe.store(true, Ordering::Release);
-                            Packet::Config(configs.for_viewer(datagram_size, video))
+                            Packet::Config(configs.for_viewer(datagram_size, codec, video))
                                 .encode(&mut response);
                             if socket.send_to(&response, peer).is_ok() {
                                 let _ = events.send(SessionEvent::Connected(peer));
@@ -1370,28 +1613,48 @@ fn spawn_host_network(
                         // A viewer restarted within the grace window comes back
                         // from a new ephemeral port, so the grace follows the
                         // IP, as the endpoint migration above does.
-                        Packet::Hello { viewer_id, .. }
-                            if current_peer.is_none()
-                                && reconnect_peer.is_some_and(|(returning, .., since)| {
-                                    returning.ip() == peer.ip() && since.elapsed() < RECONNECT_GRACE
-                                }) =>
+                        Packet::Hello {
+                            supports_hevc,
+                            supports_multi_fec,
+                            viewer_id,
+                            ..
+                        } if current_peer.is_none()
+                            && reconnect_peer.is_some_and(|(returning, .., since)| {
+                                returning.ip() == peer.ip() && since.elapsed() < RECONNECT_GRACE
+                            }) =>
                         {
-                            let (_, datagram_size, video, viewer, _) = reconnect_peer
-                                .take()
-                                .expect("the reconnect peer was just matched");
+                            let (_, datagram_size, video, saved_codec, saved_multi_fec, viewer, _) =
+                                reconnect_peer
+                                    .take()
+                                    .expect("the reconnect peer was just matched");
                             let viewer = viewer_id.or(viewer);
+                            let codec = if saved_codec == VideoCodec::H265 {
+                                VideoCodec::H265
+                            } else {
+                                negotiated_codec(configs.hevc, supports_hevc, video)
+                            };
+                            let multi_fec = video && (saved_multi_fec || supports_multi_fec);
                             active_datagram_size.store(datagram_size, Ordering::Release);
+                            active_codec.store(codec_to_atomic(codec), Ordering::Release);
+                            active_multi_fec.store(multi_fec, Ordering::Release);
                             replace_active_peer(&peers, Some((peer, video)));
                             active_video = video;
                             active_viewer = viewer;
                             last_seen = Some(Instant::now());
                             force_keyframe.store(true, Ordering::Release);
-                            Packet::Config(configs.for_viewer(datagram_size, video))
+                            Packet::Config(configs.for_viewer(datagram_size, codec, video))
                                 .encode(&mut response);
                             if let Err(error) = socket.send_to(&response, peer) {
                                 replace_active_peer(&peers, None);
-                                reconnect_peer =
-                                    Some((peer, datagram_size, video, viewer, Instant::now()));
+                                reconnect_peer = Some((
+                                    peer,
+                                    datagram_size,
+                                    video,
+                                    codec,
+                                    multi_fec,
+                                    viewer,
+                                    Instant::now(),
+                                ));
                                 last_seen = None;
                                 let _ = events.send(SessionEvent::Error(format!(
                                     "Unable to restore {peer}: {error}"
@@ -1409,6 +1672,8 @@ fn spawn_host_network(
                         Packet::Hello {
                             max_datagram_size,
                             audio_only,
+                            supports_hevc,
+                            supports_multi_fec,
                             viewer_id: Some(viewer),
                         } if current_peer.is_none()
                             && trusted.read().unwrap().contains(&viewer) =>
@@ -1416,16 +1681,26 @@ fn spawn_host_network(
                             let advertised = usize::from(max_datagram_size)
                                 .clamp(STANDARD_DATAGRAM_SIZE, MAX_DATAGRAM_SIZE);
                             let previous = pending_peer.filter(|(pending, ..)| *pending == peer);
-                            let (client_max, video) = merge_pending_hello(
-                                previous.map(|(_, max, video, _)| (max, video)),
+                            let caps = merge_pending_hello(
+                                previous.map(|(_, caps, _)| caps),
                                 advertised,
                                 configs.video && !audio_only,
+                                supports_hevc,
+                                supports_multi_fec,
                             );
-                            let datagram_size =
-                                negotiated_datagram_size(jumbo_requested, client_max, video);
+                            let datagram_size = negotiated_datagram_size(
+                                jumbo_requested,
+                                caps.max_datagram_size,
+                                caps.video,
+                            );
+                            let codec =
+                                negotiated_codec(configs.hevc, caps.supports_hevc, caps.video);
+                            let multi_fec = caps.video && caps.supports_multi_fec;
                             active_datagram_size.store(datagram_size, Ordering::Release);
-                            replace_active_peer(&peers, Some((peer, video)));
-                            active_video = video;
+                            active_codec.store(codec_to_atomic(codec), Ordering::Release);
+                            active_multi_fec.store(multi_fec, Ordering::Release);
+                            replace_active_peer(&peers, Some((peer, caps.video)));
+                            active_video = caps.video;
                             active_viewer = Some(viewer);
                             // Another viewer's request is now refused on its
                             // next Hello, since the host is taken.
@@ -1433,7 +1708,7 @@ fn spawn_host_network(
                             reconnect_peer = None;
                             last_seen = Some(Instant::now());
                             force_keyframe.store(true, Ordering::Release);
-                            Packet::Config(configs.for_viewer(datagram_size, video))
+                            Packet::Config(configs.for_viewer(datagram_size, codec, caps.video))
                                 .encode(&mut response);
                             if let Err(error) = socket.send_to(&response, peer) {
                                 let _ = events.send(SessionEvent::Error(format!(
@@ -1442,7 +1717,7 @@ fn spawn_host_network(
                                 replace_active_peer(&peers, None);
                             } else {
                                 let _ = events.send(SessionEvent::Connected(peer));
-                                let _ = events.send(SessionEvent::PeerMedia { video });
+                                let _ = events.send(SessionEvent::PeerMedia { video: caps.video });
                                 let _ = events
                                     .send(SessionEvent::TransportConfigured { datagram_size });
                                 let _ = events.send(SessionEvent::ViewerIdentity(viewer));
@@ -1451,26 +1726,30 @@ fn spawn_host_network(
                         Packet::Hello {
                             max_datagram_size,
                             audio_only,
+                            supports_hevc,
+                            supports_multi_fec,
                             viewer_id,
                         } if current_peer.is_none() => {
                             let advertised = usize::from(max_datagram_size)
                                 .clamp(STANDARD_DATAGRAM_SIZE, MAX_DATAGRAM_SIZE);
                             let previous = pending_peer.filter(|(pending, ..)| *pending == peer);
-                            let (advertised, video) = merge_pending_hello(
-                                previous.map(|(_, max, video, _)| (max, video)),
+                            let caps = merge_pending_hello(
+                                previous.map(|(_, caps, _)| caps),
                                 advertised,
                                 configs.video && !audio_only,
+                                supports_hevc,
+                                supports_multi_fec,
                             );
                             let viewer = viewer_id.or(previous.and_then(|(.., viewer)| viewer));
-                            pending_peer = Some((peer, advertised, video, viewer));
+                            pending_peer = Some((peer, caps, viewer));
                             // Ask again whenever the request changes, so the
                             // host answers what the viewer asks for now.
-                            if previous.is_none_or(|(_, _, previous_video, previous_viewer)| {
-                                previous_video != video || previous_viewer != viewer
+                            if previous.is_none_or(|(_, previous_caps, previous_viewer)| {
+                                previous_caps.video != caps.video || previous_viewer != viewer
                             }) {
                                 let _ = events.send(SessionEvent::PendingConnection {
                                     peer,
-                                    video,
+                                    video: caps.video,
                                     viewer,
                                 });
                             }
@@ -1495,6 +1774,9 @@ fn spawn_host_network(
                             // grace; a later request needs approval again.
                             replace_active_peer(&peers, None);
                             active_datagram_size.store(STANDARD_DATAGRAM_SIZE, Ordering::Release);
+                            active_codec
+                                .store(codec_to_atomic(VideoCodec::H264), Ordering::Release);
+                            active_multi_fec.store(false, Ordering::Release);
                             active_viewer = None;
                             last_seen = None;
                             reconnect_peer = None;
@@ -1598,6 +1880,18 @@ fn spawn_host_network(
                         warn!("Not sending {} bytes of copied text: too large", text.len());
                     }
                 }
+                if let Some(cursor_rx) = &control.cursor {
+                    let mut latest_cursor = None;
+                    while let Ok(pos) = cursor_rx.try_recv() {
+                        latest_cursor = Some(pos);
+                    }
+                    if let (Some(pos), Some(video_viewer)) =
+                        (latest_cursor, *peers.video.lock().unwrap())
+                    {
+                        Packet::CursorPosition(pos).encode(&mut response);
+                        let _ = socket.send_to(&response, video_viewer);
+                    }
+                }
                 if let Some(viewer) = viewer {
                     let send = |datagram: &[u8]| {
                         let _ = socket.send_to(datagram, viewer);
@@ -1637,6 +1931,8 @@ fn spawn_host_network(
                         peer,
                         active_datagram_size.load(Ordering::Acquire),
                         active_video,
+                        codec_from_atomic(active_codec.load(Ordering::Acquire)),
+                        active_multi_fec.load(Ordering::Acquire),
                         viewer,
                         Instant::now(),
                     ));
@@ -1656,6 +1952,8 @@ fn spawn_host_network(
             if reconnect_peer.is_some_and(|(.., since)| since.elapsed() >= RECONNECT_GRACE) {
                 reconnect_peer = None;
                 active_datagram_size.store(STANDARD_DATAGRAM_SIZE, Ordering::Release);
+                active_codec.store(codec_to_atomic(VideoCodec::H264), Ordering::Release);
+                active_multi_fec.store(false, Ordering::Release);
             }
         }
 
@@ -1979,6 +2277,7 @@ fn spawn_client_network(
     decode_queue: DecodeQueue,
     metrics: Arc<ClientMetrics>,
     decoder_needs_keyframe: Arc<AtomicBool>,
+    active_codec: Arc<AtomicU8>,
     events: mpsc::Sender<SessionEvent>,
     frame_notifier: FrameNotifier,
     mut audio_output_device: Option<String>,
@@ -1992,6 +2291,7 @@ fn spawn_client_network(
         let mut socket = socket;
         // Since when every receive has failed, if they are failing.
         let mut socket_failing_since = None::<Instant>;
+        let mut port_closed_since = None::<Instant>;
         // Clipboard text the host sends back after a forwarded copy.
         let mut host_events = EventReceiver::new();
         let mut host_clipboard = ClipboardAssembler::default();
@@ -2075,8 +2375,15 @@ fn spawn_client_network(
                 match send_hellos(&socket, &mut outgoing, audio_only, viewer_id) {
                     Ok(_) => {}
                     Err(error) if peer_port_closed(&error) => {
-                        let _ = events.send(SessionEvent::ViewerEnded(host_gone(was_connected)));
-                        return;
+                        if !was_connected {
+                            let _ = events.send(SessionEvent::ViewerEnded(ViewerEnd::HostNotSharing));
+                            return;
+                        }
+                        let since = *port_closed_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= PORT_CLOSED_CONFIRM_AFTER {
+                            let _ = events.send(SessionEvent::ViewerEnded(ViewerEnd::HostStopped));
+                            return;
+                        }
                     }
                     // A viewer that was watching keeps trying for the whole
                     // reconnect window, whatever the socket reports.
@@ -2106,6 +2413,7 @@ fn spawn_client_network(
             match socket.recv(&mut packet_buffer) {
                 Ok(size) => {
                     socket_failing_since = None;
+                    port_closed_since = None;
                     metrics
                         .received_bytes
                         .fetch_add(size as u64, Ordering::Relaxed);
@@ -2131,6 +2439,10 @@ fn spawn_client_network(
                                 }
                             };
                             let remote_control = config.remote_control && !audio_only;
+                            let relative_pointer = remote_control && config.relative_pointer;
+                            input
+                                .host_os
+                                .store(host_os_to_atomic(config.host_os), Ordering::Release);
                             if !audio_configured {
                                 audio_configured = true;
                                 audio_config = config.audio.clone();
@@ -2151,6 +2463,7 @@ fn spawn_client_network(
                             // audio-only viewer also drops any video offer.
                             let Some(video) = config.video.filter(|_| !audio_only) else {
                                 input.enabled.store(false, Ordering::Release);
+                                input.relative_pointer.store(false, Ordering::Release);
                                 video_enabled = false;
                                 negotiated_datagram_size = STANDARD_DATAGRAM_SIZE;
                                 let _ = events.send(SessionEvent::TransportConfigured {
@@ -2165,7 +2478,12 @@ fn spawn_client_network(
                                 }
                                 continue;
                             };
-                            if video.codec != VideoCodec::H264 {
+                            let codec_supported = match video.codec {
+                                VideoCodec::H264 => true,
+                                VideoCodec::H265 => client_supports_hevc(),
+                                _ => false,
+                            };
+                            if !codec_supported {
                                 let _ = events.send(SessionEvent::ViewerEnded(ViewerEnd::Failed(
                                     format!("Unsupported video codec: {:?}", video.codec),
                                 )));
@@ -2182,6 +2500,16 @@ fn spawn_client_network(
                                 )));
                                 return;
                             }
+                            let previous_codec =
+                                codec_from_atomic(active_codec.load(Ordering::Acquire));
+                            active_codec
+                                .store(codec_to_atomic(video.codec), Ordering::Release);
+                            if previous_codec != video.codec {
+                                decode_queue.require_keyframe();
+                                completed_frames.clear();
+                                next_frame_id = None;
+                                waiting_for_keyframe = true;
+                            }
                             negotiated_datagram_size = offered_datagram_size;
                             let _ = events.send(SessionEvent::TransportConfigured {
                                 datagram_size: negotiated_datagram_size,
@@ -2192,6 +2520,9 @@ fn spawn_client_network(
                             });
                             video_enabled = true;
                             input.enabled.store(remote_control, Ordering::Release);
+                            input
+                                .relative_pointer
+                                .store(relative_pointer, Ordering::Release);
                             if !accepted {
                                 accepted = true;
                                 was_connected = true;
@@ -2351,8 +2682,7 @@ fn spawn_client_network(
                                                 next_frame_id = Some(expected.wrapping_add(1));
                                             }
                                             DecodeQueuePush::WaitingForKeyframe
-                                            | DecodeQueuePush::Overflowed
-                                            | DecodeQueuePush::Stale => {
+                                            | DecodeQueuePush::Overflowed => {
                                                 metrics
                                                     .dropped_frames
                                                     .fetch_add(1, Ordering::Relaxed);
@@ -2441,10 +2771,21 @@ fn spawn_client_network(
                     socket_failing_since = None;
                 }
                 // The host machine answered that nothing listens on its port:
-                // Echobind there stopped sharing or quit without a goodbye.
+                // fail immediately during initial connect, but require
+                // sustained port-closed replies once connected so a transient
+                // OS/NIC ICMP glitch never drops an active gaming session.
                 Err(error) if peer_port_closed(&error) => {
-                    let _ = events.send(SessionEvent::ViewerEnded(host_gone(was_connected)));
-                    return;
+                    if !was_connected {
+                        let _ = events.send(SessionEvent::ViewerEnded(ViewerEnd::HostNotSharing));
+                        return;
+                    }
+                    let since = *port_closed_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= PORT_CLOSED_CONFIRM_AFTER {
+                        let _ = events.send(SessionEvent::ViewerEnded(ViewerEnd::HostStopped));
+                        return;
+                    }
+                    debug!("Transient port-closed error while connected: {error}");
+                    thread::sleep(SOCKET_TIMEOUT);
                 }
                 // Any other error is ridden out rather than ending the
                 // session. Network loss and sleep surface as several kinds, and
@@ -2554,6 +2895,7 @@ fn spawn_client_network(
         // The user stopped watching: free the host's slot, or withdraw a
         // request still waiting for approval, instead of letting it time out.
         input.enabled.store(false, Ordering::Release);
+        input.relative_pointer.store(false, Ordering::Release);
         send_goodbye(&socket, &mut outgoing);
     })
 }
@@ -2565,15 +2907,19 @@ fn send_hellos(
     audio_only: bool,
     viewer_id: ViewerId,
 ) -> io::Result<usize> {
+    let supports_hevc = client_supports_hevc();
+    let supports_multi_fec = true;
     // The identified Hello goes first, so a host that always allows this
     // device accepts it before a plain Hello can show the host an approval
     // prompt. Hosts that predate identities ignore it. The legacy empty hello
     // lets standard-MTU ECB2 hosts see the request, then the last one
-    // advertises jumbo capability and any audio-only request to upgraded
-    // hosts.
+    // advertises jumbo capability, HEVC/FEC support, and any audio-only
+    // request to upgraded hosts.
     Packet::Hello {
         max_datagram_size: MAX_DATAGRAM_SIZE as u16,
         audio_only,
+        supports_hevc,
+        supports_multi_fec,
         viewer_id: Some(viewer_id),
     }
     .encode(outgoing);
@@ -2581,6 +2927,8 @@ fn send_hellos(
     Packet::Hello {
         max_datagram_size: STANDARD_DATAGRAM_SIZE as u16,
         audio_only: false,
+        supports_hevc: false,
+        supports_multi_fec: false,
         viewer_id: None,
     }
     .encode(outgoing);
@@ -2588,6 +2936,8 @@ fn send_hellos(
     Packet::Hello {
         max_datagram_size: MAX_DATAGRAM_SIZE as u16,
         audio_only,
+        supports_hevc,
+        supports_multi_fec,
         viewer_id: None,
     }
     .encode(outgoing);
@@ -2601,21 +2951,14 @@ fn send_goodbye(socket: &UdpSocket, outgoing: &mut Vec<u8>) {
     }
 }
 
-/// How a viewer's session ends when the host's port turns out to be closed.
-fn host_gone(was_connected: bool) -> ViewerEnd {
-    if was_connected {
-        ViewerEnd::HostStopped
-    } else {
-        ViewerEnd::HostNotSharing
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn spawn_video_decoder(
     running: Arc<AtomicBool>,
     decode_queue: DecodeQueue,
     latest_frame: LatestFrame,
     metrics: Arc<ClientMetrics>,
     needs_keyframe: Arc<AtomicBool>,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] active_codec: Arc<AtomicU8>,
     events: mpsc::Sender<SessionEvent>,
     frame_notifier: FrameNotifier,
 ) -> JoinHandle<()> {
@@ -2628,6 +2971,7 @@ fn spawn_video_decoder(
                 latest_frame.clone(),
                 metrics.clone(),
                 needs_keyframe.clone(),
+                active_codec.clone(),
                 events.clone(),
                 frame_notifier.clone(),
             ) {
@@ -2705,11 +3049,6 @@ fn run_software_video_decoder(
             decoder_generation = generation;
         }
         let queue_elapsed = received.received_at.elapsed();
-        if queue_elapsed > VIDEO_STALE_AGE {
-            metrics.dropped_frames.fetch_add(1, Ordering::Relaxed);
-            needs_keyframe.store(true, Ordering::Release);
-            continue;
-        }
         metrics.decode_queue_us.fetch_add(
             queue_elapsed.as_micros().min(u128::from(u64::MAX)) as u64,
             Ordering::Relaxed,
@@ -2874,13 +3213,18 @@ mod tests {
                 command_rx,
                 event_tx,
                 HostConfigs {
-                    standard: config.clone(),
-                    jumbo: config.clone(),
+                    h264_standard: config.clone(),
+                    h264_jumbo: config.clone(),
+                    hevc_standard: config.clone(),
+                    hevc_jumbo: config.clone(),
                     audio_only: config,
                     video,
+                    hevc: false,
                 },
                 false,
                 Arc::new(AtomicUsize::new(STANDARD_DATAGRAM_SIZE)),
+                Arc::new(AtomicU8::new(codec_to_atomic(VideoCodec::H264))),
+                Arc::new(AtomicBool::new(false)),
                 Arc::new(Mutex::new(None)),
                 trusted,
                 control,
@@ -2979,6 +3323,8 @@ mod tests {
                 datagram_size: STANDARD_DATAGRAM_SIZE as u16,
             }),
             remote_control: true,
+            relative_pointer: true,
+            host_os: Some(HostOs::Windows),
         })
         .unwrap();
         let host = LoopbackHost::start_with(
@@ -2987,6 +3333,7 @@ mod tests {
             Some(HostControl {
                 injector,
                 clipboard,
+                cursor: None,
             }),
         );
         let viewer =
@@ -3247,17 +3594,42 @@ mod tests {
     #[test]
     fn host_offers_an_audio_only_config_to_audio_only_viewers() {
         let configs = HostConfigs {
-            standard: b"standard".to_vec(),
-            jumbo: b"jumbo".to_vec(),
+            h264_standard: b"standard".to_vec(),
+            h264_jumbo: b"jumbo".to_vec(),
+            hevc_standard: b"hevc_standard".to_vec(),
+            hevc_jumbo: b"hevc_jumbo".to_vec(),
             audio_only: b"audio".to_vec(),
             video: true,
+            hevc: true,
         };
         assert_eq!(
-            configs.for_viewer(STANDARD_DATAGRAM_SIZE, true),
+            configs.for_viewer(STANDARD_DATAGRAM_SIZE, VideoCodec::H264, true),
             b"standard"
         );
-        assert_eq!(configs.for_viewer(JUMBO_DATAGRAM_SIZE, true), b"jumbo");
-        assert_eq!(configs.for_viewer(JUMBO_DATAGRAM_SIZE, false), b"audio");
+        assert_eq!(
+            configs.for_viewer(JUMBO_DATAGRAM_SIZE, VideoCodec::H264, true),
+            b"jumbo"
+        );
+        assert_eq!(
+            configs.for_viewer(STANDARD_DATAGRAM_SIZE, VideoCodec::H265, true),
+            b"hevc_standard"
+        );
+        assert_eq!(
+            configs.for_viewer(JUMBO_DATAGRAM_SIZE, VideoCodec::H265, true),
+            b"hevc_jumbo"
+        );
+        assert_eq!(
+            configs.for_viewer(JUMBO_DATAGRAM_SIZE, VideoCodec::H265, false),
+            b"audio"
+        );
+    }
+
+    #[test]
+    fn hevc_requires_video_and_both_sides_to_agree() {
+        assert_eq!(negotiated_codec(true, true, true), VideoCodec::H265);
+        assert_eq!(negotiated_codec(false, true, true), VideoCodec::H264);
+        assert_eq!(negotiated_codec(true, false, true), VideoCodec::H264);
+        assert_eq!(negotiated_codec(true, true, false), VideoCodec::H264);
     }
 
     #[test]
@@ -3283,16 +3655,27 @@ mod tests {
     #[test]
     fn one_audio_only_hello_keeps_a_pending_viewer_audio_only() {
         // The legacy Hello (video) and the capability Hello (audio-only) can
-        // arrive in either order; both orders end audio-only at jumbo size.
-        let first = merge_pending_hello(None, STANDARD_DATAGRAM_SIZE, true);
+        // arrive in either order; both orders end audio-only at jumbo size
+        // while preserving HEVC and multi-FEC capability bits.
+        let first = merge_pending_hello(None, STANDARD_DATAGRAM_SIZE, true, false, false);
         assert_eq!(
-            merge_pending_hello(Some(first), JUMBO_DATAGRAM_SIZE, false),
-            (JUMBO_DATAGRAM_SIZE, false)
+            merge_pending_hello(Some(first), JUMBO_DATAGRAM_SIZE, false, true, true),
+            PendingCapabilities {
+                max_datagram_size: JUMBO_DATAGRAM_SIZE,
+                video: false,
+                supports_hevc: true,
+                supports_multi_fec: true,
+            }
         );
-        let first = merge_pending_hello(None, JUMBO_DATAGRAM_SIZE, false);
+        let first = merge_pending_hello(None, JUMBO_DATAGRAM_SIZE, false, true, true);
         assert_eq!(
-            merge_pending_hello(Some(first), STANDARD_DATAGRAM_SIZE, true),
-            (JUMBO_DATAGRAM_SIZE, false)
+            merge_pending_hello(Some(first), STANDARD_DATAGRAM_SIZE, true, false, false),
+            PendingCapabilities {
+                max_datagram_size: JUMBO_DATAGRAM_SIZE,
+                video: false,
+                supports_hevc: true,
+                supports_multi_fec: true,
+            }
         );
     }
 
@@ -3311,8 +3694,8 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     fn pacing_batches_are_bounded_by_bytes_for_standard_and_jumbo_datagrams() {
-        assert_eq!(video_pacing_batch_datagrams(STANDARD_DATAGRAM_SIZE), 16);
-        assert_eq!(video_pacing_batch_datagrams(JUMBO_DATAGRAM_SIZE), 2);
+        assert_eq!(video_pacing_batch_datagrams(STANDARD_DATAGRAM_SIZE), 8);
+        assert_eq!(video_pacing_batch_datagrams(JUMBO_DATAGRAM_SIZE), 1);
         for datagram_size in [STANDARD_DATAGRAM_SIZE, JUMBO_DATAGRAM_SIZE] {
             let batch = video_pacing_batch_datagrams(datagram_size);
             assert!(batch * datagram_size <= VIDEO_PACING_BATCH_BYTES);
@@ -3323,24 +3706,23 @@ mod tests {
     #[test]
     fn decode_queue_discards_backlog_until_a_fresh_keyframe() {
         let queue = DecodeQueue::new();
+        for frame_id in 0..VIDEO_DECODE_QUEUE_CAPACITY as u64 {
+            assert_eq!(
+                queue.push(received(frame_id, frame_id == 0, Duration::ZERO)),
+                DecodeQueuePush::Queued
+            );
+        }
+        let overflow_id = VIDEO_DECODE_QUEUE_CAPACITY as u64;
         assert_eq!(
-            queue.push(received(0, true, Duration::ZERO)),
-            DecodeQueuePush::Queued
-        );
-        assert_eq!(
-            queue.push(received(1, false, Duration::ZERO)),
-            DecodeQueuePush::Queued
-        );
-        assert_eq!(
-            queue.push(received(2, false, Duration::ZERO)),
+            queue.push(received(overflow_id, false, Duration::ZERO)),
             DecodeQueuePush::Overflowed
         );
         assert_eq!(
-            queue.push(received(3, false, Duration::ZERO)),
+            queue.push(received(overflow_id + 1, false, Duration::ZERO)),
             DecodeQueuePush::WaitingForKeyframe
         );
         assert_eq!(
-            queue.push(received(4, true, Duration::ZERO)),
+            queue.push(received(overflow_id + 2, true, Duration::ZERO)),
             DecodeQueuePush::Queued
         );
     }
@@ -3370,15 +3752,15 @@ mod tests {
     }
 
     #[test]
-    fn decode_queue_rejects_stale_frames() {
+    fn decode_queue_preserves_reference_chain_after_brief_pause() {
         let queue = DecodeQueue::new();
         assert_eq!(
-            queue.push(received(
-                0,
-                true,
-                VIDEO_STALE_AGE + Duration::from_millis(1)
-            )),
-            DecodeQueuePush::Stale
+            queue.push(received(0, true, Duration::from_millis(60))),
+            DecodeQueuePush::Queued
+        );
+        assert_eq!(
+            queue.push(received(1, false, Duration::from_millis(55))),
+            DecodeQueuePush::Queued
         );
     }
 

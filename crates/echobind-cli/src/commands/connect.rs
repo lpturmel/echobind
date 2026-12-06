@@ -297,6 +297,8 @@ fn request_config(socket: &UdpSocket) -> Result<AudioConfig> {
         max_datagram_size: echobind_core::protocol::STANDARD_DATAGRAM_SIZE as u16,
         audio_only: false,
         viewer_id: None,
+        supports_hevc: false,
+        supports_multi_fec: false,
     }
     .encode(&mut hello);
     info!("[UDP] Sending hello and waiting for audio config");

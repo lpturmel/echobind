@@ -24,6 +24,7 @@ pub enum Icon {
     VolumeOff,
     Edit,
     Bookmark,
+    Crosshair,
 }
 
 struct Grid {
@@ -230,6 +231,13 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             outline.extend(grid.arc((7.0, 5.0), 2.0, 180.0, 270.0));
             outline.extend(grid.arc((17.0, 5.0), 2.0, -90.0, 0.0));
             painter.add(Shape::closed_line(outline, stroke));
+        }
+        Icon::Crosshair => {
+            painter.circle_stroke(grid.at(12.0, 12.0), 6.0 * scale, stroke);
+            segment((12.0, 2.0), (12.0, 6.0));
+            segment((12.0, 18.0), (12.0, 22.0));
+            segment((2.0, 12.0), (6.0, 12.0));
+            segment((18.0, 12.0), (22.0, 12.0));
         }
     }
 }

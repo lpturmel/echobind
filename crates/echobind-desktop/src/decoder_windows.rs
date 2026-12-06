@@ -10,7 +10,7 @@
 
 use super::{
     cap_sps_level, ClientMetrics, DecodeQueue, DisplayFrame, DisplayFrameData, FrameNotifier,
-    LatestFrame, SessionEvent, VIDEO_STALE_AGE,
+    LatestFrame, SessionEvent,
 };
 use crate::video_renderer::{YuvFrame, YuvPlane};
 use std::{
@@ -96,12 +96,10 @@ pub(super) fn run_decoder(
             decoder.flush();
             decoder_generation = generation;
         }
+        // Reference-preserving catch-up: decode intact frames in order even
+        // after a brief scheduling pause instead of flushing and requesting a
+        // recovery IDR storm.
         let queue_elapsed = received.received_at.elapsed();
-        if queue_elapsed > VIDEO_STALE_AGE {
-            metrics.dropped_frames.fetch_add(1, Ordering::Relaxed);
-            needs_keyframe.store(true, Ordering::Release);
-            continue;
-        }
         metrics.decode_queue_us.fetch_add(
             queue_elapsed.as_micros().min(u128::from(u64::MAX)) as u64,
             Ordering::Relaxed,

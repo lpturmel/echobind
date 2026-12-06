@@ -10,6 +10,8 @@ const EVENTS_HEADER_LEN: usize = 16;
 const VIDEO_FLAG_KEYFRAME: u8 = 1;
 const VIDEO_FLAG_RECOVERY: u8 = 1 << 1;
 const HELLO_FLAG_AUDIO_ONLY: u8 = 1;
+const HELLO_FLAG_HEVC: u8 = 1 << 1;
+const HELLO_FLAG_MULTI_FEC: u8 = 1 << 2;
 const HELLO_CAPABILITY_LEN: usize = 3;
 const HELLO_IDENTIFIED_LEN: usize = HELLO_CAPABILITY_LEN + VIEWER_ID_LEN;
 const VIEWER_ID_LEN: usize = 16;
@@ -20,6 +22,8 @@ const STAGED_SERVER_STATS_LEN: usize = 15 * size_of::<f32>() + 9 * size_of::<u64
 const NVENC_COUNTER_SERVER_STATS_LEN: usize = 15 * size_of::<f32>() + 11 * size_of::<u64>();
 const SERVER_STATS_LEN: usize = 21 * size_of::<f32>() + 15 * size_of::<u64>();
 pub const VIDEO_RECOVERY_HEADER_LEN: usize = 4;
+/// Maximum number of interleaved XOR parity stripes per video frame.
+pub const MAX_FEC_STRIPES: usize = 4;
 
 // The standard mode keeps the complete IPv6 packet below an Ethernet 1500-byte
 // MTU. Jumbo mode is only used after the client advertises support and the host
@@ -47,6 +51,8 @@ pub enum Packet<'a> {
         max_datagram_size: u16,
         audio_only: bool,
         viewer_id: Option<ViewerId>,
+        supports_hevc: bool,
+        supports_multi_fec: bool,
     },
     Config(&'a [u8]),
     Ping(u64),
@@ -240,16 +246,20 @@ impl Packet<'_> {
                 max_datagram_size,
                 audio_only,
                 viewer_id,
+                supports_hevc,
+                supports_multi_fec,
             } => {
+                let flags = (u8::from(*audio_only) * HELLO_FLAG_AUDIO_ONLY)
+                    | (u8::from(*supports_hevc) * HELLO_FLAG_HEVC)
+                    | (u8::from(*supports_multi_fec) * HELLO_FLAG_MULTI_FEC);
                 if let Some(viewer_id) = viewer_id {
                     let [high, low] = max_datagram_size.to_be_bytes();
                     Self::begin_packet(Self::HELLO, out);
-                    let flags = u8::from(*audio_only) * HELLO_FLAG_AUDIO_ONLY;
                     out.extend_from_slice(&[high, low, flags]);
                     out.extend_from_slice(&viewer_id.0);
-                } else if *audio_only {
+                } else if flags != 0 {
                     let [high, low] = max_datagram_size.to_be_bytes();
-                    Self::encode_packet(Self::HELLO, &[high, low, HELLO_FLAG_AUDIO_ONLY], out);
+                    Self::encode_packet(Self::HELLO, &[high, low, flags], out);
                 } else if usize::from(*max_datagram_size) <= STANDARD_DATAGRAM_SIZE {
                     Self::encode_packet(Self::HELLO, &[], out);
                 } else {
@@ -427,25 +437,28 @@ impl<'a> TryFrom<&'a [u8]> for Packet<'a> {
                 max_datagram_size: STANDARD_DATAGRAM_SIZE as u16,
                 audio_only: false,
                 viewer_id: None,
+                supports_hevc: false,
+                supports_multi_fec: false,
             }),
             Packet::HELLO
                 if payload.len() == 2
                     || payload.len() == HELLO_CAPABILITY_LEN
                     || payload.len() == HELLO_IDENTIFIED_LEN =>
             {
+                let flags = payload.get(2).copied().unwrap_or(0);
                 Ok(Packet::Hello {
                     max_datagram_size: u16::from_be_bytes(
                         payload[..2]
                             .try_into()
                             .map_err(|_| PacketParseError::Invalid)?,
                     ),
-                    audio_only: payload
-                        .get(2)
-                        .is_some_and(|flags| flags & HELLO_FLAG_AUDIO_ONLY != 0),
+                    audio_only: flags & HELLO_FLAG_AUDIO_ONLY != 0,
                     viewer_id: payload
                         .get(HELLO_CAPABILITY_LEN..)
                         .and_then(|id| id.try_into().ok())
                         .map(ViewerId),
+                    supports_hevc: flags & HELLO_FLAG_HEVC != 0,
+                    supports_multi_fec: flags & HELLO_FLAG_MULTI_FEC != 0,
                 })
             }
             Packet::CONFIG => Ok(Packet::Config(payload)),
@@ -693,9 +706,10 @@ fn parse_video_fragment(payload: &[u8]) -> Result<VideoFragment<'_>, PacketParse
     let flags = payload[20];
 
     let is_recovery = flags & VIDEO_FLAG_RECOVERY != 0;
+    let recovery_stripe = index.checked_sub(total).map(usize::from);
     if total == 0
         || (!is_recovery && index >= total)
-        || (is_recovery && index != total)
+        || (is_recovery && !recovery_stripe.is_some_and(|stripe| stripe < MAX_FEC_STRIPES))
         || total as usize > MAX_VIDEO_FRAGMENTS
         || flags & !(VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_RECOVERY) != 0
         || payload.len() - VIDEO_HEADER_LEN > MAX_VIDEO_FRAGMENT_PAYLOAD
@@ -778,6 +792,8 @@ mod tests {
             max_datagram_size: JUMBO_DATAGRAM_SIZE as u16,
             audio_only: false,
             viewer_id: None,
+            supports_hevc: false,
+            supports_multi_fec: false,
         };
         let encoded = round_trip(hello);
         assert_eq!(
@@ -786,6 +802,8 @@ mod tests {
                 max_datagram_size: JUMBO_DATAGRAM_SIZE as u16,
                 audio_only: false,
                 viewer_id: None,
+                supports_hevc: false,
+                supports_multi_fec: false,
             })
         );
 
@@ -797,6 +815,8 @@ mod tests {
                 max_datagram_size: STANDARD_DATAGRAM_SIZE as u16,
                 audio_only: false,
                 viewer_id: None,
+                supports_hevc: false,
+                supports_multi_fec: false,
             })
         );
     }
@@ -807,6 +827,8 @@ mod tests {
             max_datagram_size: STANDARD_DATAGRAM_SIZE as u16,
             audio_only: true,
             viewer_id: None,
+            supports_hevc: false,
+            supports_multi_fec: false,
         };
         let encoded = round_trip(hello);
         assert_eq!(encoded.len(), HEADER_LEN + 3);
@@ -816,20 +838,24 @@ mod tests {
                 max_datagram_size: STANDARD_DATAGRAM_SIZE as u16,
                 audio_only: true,
                 viewer_id: None,
+                supports_hevc: false,
+                supports_multi_fec: false,
             })
         );
 
-        // Unknown flag bits are reserved and must not imply audio-only.
+        // Capability and unknown flag bits must not imply audio-only.
         let mut future = MAGIC.to_vec();
         future.push(Packet::HELLO);
         future.extend_from_slice(&(STANDARD_DATAGRAM_SIZE as u16).to_be_bytes());
-        future.push(0b10);
+        future.push(0b1000_0110);
         assert_eq!(
             Packet::try_from(future.as_slice()),
             Ok(Packet::Hello {
                 max_datagram_size: STANDARD_DATAGRAM_SIZE as u16,
                 audio_only: false,
                 viewer_id: None,
+                supports_hevc: true,
+                supports_multi_fec: true,
             })
         );
     }
@@ -842,6 +868,8 @@ mod tests {
                 max_datagram_size: JUMBO_DATAGRAM_SIZE as u16,
                 audio_only,
                 viewer_id: Some(viewer_id),
+                supports_hevc: true,
+                supports_multi_fec: true,
             };
             let encoded = round_trip(hello);
             // Hosts that predate identities reject this length, so they only
@@ -853,6 +881,8 @@ mod tests {
                     max_datagram_size: JUMBO_DATAGRAM_SIZE as u16,
                     audio_only,
                     viewer_id: Some(viewer_id),
+                    supports_hevc: true,
+                    supports_multi_fec: true,
                 })
             );
         }
@@ -861,6 +891,8 @@ mod tests {
             max_datagram_size: STANDARD_DATAGRAM_SIZE as u16,
             audio_only: false,
             viewer_id: Some(viewer_id),
+            supports_hevc: false,
+            supports_multi_fec: false,
         });
         truncated.pop();
         assert_eq!(

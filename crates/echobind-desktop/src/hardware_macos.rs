@@ -1060,6 +1060,7 @@ mod tests {
                 decoder_latest,
                 decoder_metrics,
                 decoder_needs_keyframe,
+                Arc::new(std::sync::atomic::AtomicU8::new(0)),
                 events,
                 Arc::new(|| {}),
             )

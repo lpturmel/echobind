@@ -53,8 +53,7 @@ impl EchobindApp {
             return video;
         }
         let dt = context.input(|input| input.stable_dt).min(0.1);
-        let pointer = self
-            .controlling()
+        let pointer = (self.controlling() && !self.control.pointer_locked)
             .then(|| self.steering_pointer(context, area));
         let delta = match pointer {
             Some(Some(pointer)) => vec2(
@@ -102,13 +101,20 @@ impl EchobindApp {
 
     /// The viewer's pointer, when it is over the video or dragging there.
     fn steering_pointer(&self, context: &egui::Context, area: Rect) -> Option<Pos2> {
-        let pointer = context.input(|input| input.pointer.hover_pos())?;
+        let dragging = self.control.dragging();
+        let pointer = context.input(|input| {
+            if dragging {
+                input.pointer.latest_pos()
+            } else {
+                input.pointer.hover_pos()
+            }
+        })?;
         let over = area.contains(pointer)
             && !self.control.blocked(pointer)
             && context
                 .layer_id_at(pointer)
                 .is_none_or(|layer| layer.order == egui::Order::Background);
-        (over || self.control.dragging()).then_some(pointer)
+        (over || dragging).then_some(pointer)
     }
 }
 

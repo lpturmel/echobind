@@ -16,7 +16,7 @@ use eframe::egui::{
 };
 use std::time::Instant;
 
-const FRAME_RATES: [u32; 4] = [30, 60, 90, 120];
+const FRAME_RATES: [u32; 5] = [30, 60, 90, 100, 120];
 const TOOLBAR_FILL: Color32 = Color32::from_rgba_premultiplied(12, 13, 16, 240);
 const HUD_FILL: Color32 = Color32::from_rgba_premultiplied(8, 8, 10, 240);
 pub(super) const DIM_FILL: Color32 = Color32::from_rgba_premultiplied(7, 7, 9, 209);
@@ -188,7 +188,7 @@ fn resolution_label(resolution: VideoResolution, width: u32, height: u32) -> Str
 }
 
 impl EchobindApp {
-    fn compact(context: &egui::Context) -> bool {
+    pub(super) fn compact(context: &egui::Context) -> bool {
         context.content_rect().width() < theme::COMPACT_BREAKPOINT
     }
 
@@ -305,6 +305,11 @@ impl EchobindApp {
     }
 
     fn show_notice(&self, ui: &mut Ui) {
+        if self.mode == Mode::Host {
+            if let Some(reason) = &self.control_blocked {
+                widgets::banner(ui, Tone::Caution, "Remote input blocked by Windows", reason);
+            }
+        }
         if let Some(notice) = &self.notice {
             widgets::banner(ui, notice.tone, &notice.title, &notice.body);
         }
@@ -987,7 +992,12 @@ impl EchobindApp {
             } else if save {
                 self.save_form();
             }
-            widgets::key_hint(ui, &["F11"], "", "toggles fullscreen while watching");
+            widgets::key_hint(
+                ui,
+                &["Ctrl+Alt+Shift+F"],
+                "",
+                "fullscreen · +M locks game mouse",
+            );
         });
     }
 
@@ -1100,7 +1110,11 @@ impl EchobindApp {
                 self.drawer_open = false;
             }
         }
-        self.stream_toolbar(ui, toolbar_bounds, compact);
+        if self.control.pointer_locked {
+            self.pointer_lock_banner(ui, toolbar_bounds);
+        } else {
+            self.stream_toolbar(ui, toolbar_bounds, compact);
+        }
 
         if let Some(dock) = dock {
             paint_surface(ui, dock, theme::SURFACE);
@@ -1164,7 +1178,11 @@ impl EchobindApp {
         } else {
             40.0 + 4.0 + volume_slider_width + 4.0 + 28.0
         };
-        let buttons_width = volume_width + 40.0 * 3.0 + disconnect_width + 8.0 * 4.0;
+        let show_mouse_lock = self.controlling();
+        let icon_buttons = if show_mouse_lock { 4.0 } else { 3.0 };
+        let button_gaps = if show_mouse_lock { 5.0 } else { 4.0 };
+        let buttons_width =
+            volume_width + 40.0 * icon_buttons + disconnect_width + 8.0 * button_gaps;
         let width =
             8.0 + if readout_width > 0.0 {
                 readout_width + 8.0 + 1.0 + 8.0
@@ -1244,6 +1262,31 @@ impl EchobindApp {
                     self.apply_volume();
                 }
 
+                if show_mouse_lock {
+                    let supported = self.relative_pointer_supported();
+                    let tip = if !supported {
+                        "Host doesn't support relative game mouse"
+                    } else if self.control.pointer_locked {
+                        "Release game mouse (Ctrl+Alt+Shift+M)"
+                    } else {
+                        "Lock mouse for games (Ctrl+Alt+Shift+M)"
+                    };
+                    let kind = if self.control.pointer_locked {
+                        IconButtonKind::Pressed
+                    } else {
+                        IconButtonKind::Ghost
+                    };
+                    let clicked = ui
+                        .add_enabled_ui(supported, |ui| {
+                            widgets::icon_button(ui, Icon::Crosshair, tip, kind)
+                        })
+                        .inner
+                        .clicked();
+                    if clicked {
+                        let context = ui.ctx().clone();
+                        self.set_pointer_locked(&context, !self.control.pointer_locked);
+                    }
+                }
                 let health_open = if compact {
                     self.drawer_open
                 } else {
@@ -1254,7 +1297,14 @@ impl EchobindApp {
                 } else {
                     IconButtonKind::Ghost
                 };
-                if widgets::icon_button(ui, Icon::Activity, "Stream health (F10)", kind).clicked() {
+                if widgets::icon_button(
+                    ui,
+                    Icon::Activity,
+                    "Stream health (Ctrl+Alt+Shift+S)",
+                    kind,
+                )
+                .clicked()
+                {
                     if compact {
                         self.drawer_open = !self.drawer_open;
                     } else {
@@ -1262,9 +1312,9 @@ impl EchobindApp {
                     }
                 }
                 let (fill_kind, fill_tip) = if self.framing.fill {
-                    (IconButtonKind::Pressed, "Fit the whole screen (F9)")
+                    (IconButtonKind::Pressed, "Fit the whole screen (Ctrl+Alt+Shift+Z)")
                 } else {
-                    (IconButtonKind::Ghost, "Fill the window (F9)")
+                    (IconButtonKind::Ghost, "Fill the window (Ctrl+Alt+Shift+Z)")
                 };
                 if widgets::icon_button(ui, Icon::Fill, fill_tip, fill_kind).clicked() {
                     self.framing.fill = !self.framing.fill;
@@ -1272,7 +1322,7 @@ impl EchobindApp {
                 if widgets::icon_button(
                     ui,
                     Icon::Maximize,
-                    "Fullscreen (F11)",
+                    "Fullscreen (Ctrl+Alt+Shift+F)",
                     IconButtonKind::Ghost,
                 )
                 .clicked()
@@ -1665,10 +1715,84 @@ impl EchobindApp {
                                     widgets::key_value(ui, key, &value, true, 12.0);
                                 }
                             });
-                            widgets::key_hint(ui, &["F11", "Esc"], "or", "to exit fullscreen");
-                            widgets::key_hint(ui, &["F10"], "", "hides these stats");
-                            widgets::key_hint(ui, &["F9"], "", "fills or fits the screen");
+                            let exit_keys: &[&str] = if self.controlling() {
+                                &["Ctrl+Alt+Shift+F"]
+                            } else {
+                                &["Ctrl+Alt+Shift+F", "Esc"]
+                            };
+                            widgets::key_hint(ui, exit_keys, "or", "to exit fullscreen");
+                            if self.relative_pointer_supported() {
+                                let lock_label = if self.control.pointer_locked {
+                                    "releases game mouse"
+                                } else {
+                                    "locks mouse for games"
+                                };
+                                widgets::key_hint(ui, &["Ctrl+Alt+Shift+M"], "", lock_label);
+                            }
+                            widgets::key_hint(ui, &["Ctrl+Alt+Shift+S"], "", "hides these stats");
+                            widgets::key_hint(
+                                ui,
+                                &["Ctrl+Alt+Shift+Z"],
+                                "",
+                                "fills or fits the screen",
+                            );
                         });
+                    });
+            });
+    }
+
+    /// Non-blocking top-center pill shown in windowed mode while mouse lock is
+    /// active, keeping the bottom of the game unobstructed.
+    fn pointer_lock_banner(&self, ui: &Ui, bounds: Rect) {
+        let galley = ui.painter().layout_no_wrap(
+            "Mouse locked · Ctrl+Alt+Shift+M to release".to_owned(),
+            theme::inter(12.0, Weight::Medium),
+            theme::TEXT,
+        );
+        let size = vec2(galley.size().x + 28.0, 30.0);
+        let rect = Rect::from_center_size(pos2(bounds.center().x, bounds.top() + 24.0), size);
+        ui.painter().add(
+            theme::overlay_shadow().as_shape(rect, CornerRadius::same(theme::RADIUS_SURFACE)),
+        );
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(theme::RADIUS_SURFACE),
+            HUD_FILL,
+            Stroke::new(1.0, theme::CONTROL_BORDER),
+            StrokeKind::Inside,
+        );
+        ui.painter().galley(
+            pos2(
+                rect.center().x - galley.size().x / 2.0,
+                rect.center().y - galley.size().y / 2.0,
+            ),
+            galley,
+            theme::TEXT,
+        );
+    }
+
+    /// Brief non-interactable release reminder shown in fullscreen right after
+    /// entering mouse lock.
+    pub(super) fn show_pointer_lock_hint(&self, context: &egui::Context) {
+        if !self.control.show_lock_hint() {
+            return;
+        }
+        egui::Area::new("pointer-lock-hint".into())
+            .anchor(Align2::CENTER_TOP, vec2(0.0, 16.0))
+            .interactable(false)
+            .show(context, |ui| {
+                egui::Frame::new()
+                    .fill(HUD_FILL)
+                    .stroke(Stroke::new(1.0, theme::CONTROL_BORDER))
+                    .corner_radius(theme::RADIUS_SURFACE)
+                    .inner_margin(Margin::symmetric(14, 7))
+                    .show(ui, |ui| {
+                        ui.label(widgets::text(
+                            "Mouse locked for games · Ctrl+Alt+Shift+M to release",
+                            12.0,
+                            Weight::Medium,
+                            theme::TEXT,
+                        ));
                     });
             });
     }
@@ -2129,7 +2253,7 @@ impl EchobindApp {
                 });
             });
             let width = ui.available_width();
-            widgets::slider(ui, &mut self.bitrate_mbps, 1..=200, "Bitrate in Mbps", width).on_hover_text(
+            widgets::slider(ui, &mut self.bitrate_mbps, 1..=250, "Bitrate in Mbps", width).on_hover_text(
                 "This is encoded-video payload before recovery, UDP/IP, and Ethernet overhead. Use 80 Mbps or less on a physical 100-Mbps path.",
             );
             let (rect, _) =
@@ -2152,7 +2276,7 @@ impl EchobindApp {
             ui.painter().text(
                 rect.right_center(),
                 Align2::RIGHT_CENTER,
-                "200",
+                "250",
                 font,
                 theme::MUTED,
             );

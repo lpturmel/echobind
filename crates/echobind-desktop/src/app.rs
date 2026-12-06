@@ -3,6 +3,7 @@ mod framing;
 mod views;
 
 use crate::{
+    launch::{LaunchConfig, TelemetryWriter},
     presence::Presence,
     saved::{SavedSession, SavedSessions},
     session::{
@@ -127,6 +128,16 @@ pub struct EchobindApp {
     /// Whether viewers may drive this computer's keyboard and mouse.
     share_remote_control: bool,
     control: control::RemoteControl,
+    /// Last cursor grab/visibility commands sent to the OS window, kept outside
+    /// `RemoteControl` so resets and disconnects always restore a free cursor.
+    applied_cursor_grab: egui::viewport::CursorGrab,
+    applied_cursor_visible: bool,
+    /// Last observed OS fullscreen state, to stay synced with native controls
+    /// (such as macOS's green fullscreen button).
+    last_viewport_fullscreen: Option<bool>,
+    /// Non-sticky host notice shown while the OS blocks injected input (e.g.
+    /// Windows UIPI over an elevated window).
+    control_blocked: Option<String>,
     /// Fit or fill for the remote video, and where a filled one is panned.
     framing: framing::Framing,
     watch_volume: u32,
@@ -199,16 +210,69 @@ pub struct EchobindApp {
     lost_frames: u64,
     server_stats: Option<ServerStats>,
     server_stats_received_at: Option<Instant>,
+    telemetry: Option<TelemetryWriter>,
+    exit_deadline: Option<Instant>,
 }
 
 impl EchobindApp {
+    pub(crate) fn new_with_launch(
+        creation_context: &eframe::CreationContext<'_>,
+        launch: LaunchConfig,
+    ) -> Self {
+        let mut app = Self::new(creation_context);
+        if let Some(path) = &launch.metrics_log {
+            match TelemetryWriter::open(path) {
+                Ok(writer) => app.telemetry = Some(writer),
+                Err(error) => tracing::warn!("{error}"),
+            }
+        }
+        if let Some(duration) = launch.exit_after {
+            app.exit_deadline = Some(Instant::now() + duration);
+        }
+        if let Some(bind_ip) = launch.bind_ip {
+            app.host_ip = bind_ip;
+        }
+        if let Some(port) = launch.port {
+            app.port = port;
+            app.port_text = port.to_string();
+        }
+        if let Some(fps) = launch.fps {
+            app.frames_per_second = fps;
+        }
+        if let Some(bitrate) = launch.bitrate_mbps {
+            app.bitrate_mbps = bitrate;
+        }
+        if let Some(resolution) = launch.resolution {
+            app.resolution = resolution;
+        }
+        if launch.jumbo_datagrams {
+            app.jumbo_datagrams = true;
+        }
+        if launch.auto_host {
+            app.mode = Mode::Host;
+            app.start_host();
+        } else if let Some(addr) = launch.auto_connect {
+            app.mode = Mode::Connect;
+            app.server_ip = addr.ip().to_string();
+            app.port = addr.port();
+            app.port_text = addr.port().to_string();
+            app.connect(&creation_context.egui_ctx);
+        }
+        if launch.fullscreen {
+            app.set_fullscreen(&creation_context.egui_ctx, true);
+        }
+        app
+    }
+
     pub fn new(creation_context: &eframe::CreationContext<'_>) -> Self {
         theme::install(&creation_context.egui_ctx);
         let audio_output_devices = DesktopSession::audio_output_devices().unwrap_or_default();
         let (saved, saved_error) = SavedSessions::load();
         let (trusted, trusted_error) = TrustedViewers::load();
         let repaint_context = creation_context.egui_ctx.clone();
-        let presence = Presence::start(Arc::new(move || repaint_context.request_repaint()));
+        let presence_notifier = crate::repaint::frame_notifier(repaint_context.clone())
+            .unwrap_or_else(|_| Arc::new(move || repaint_context.request_repaint()));
+        let presence = Presence::start(presence_notifier);
         let notice = saved_error
             .map(|error| {
                 Notice::new(
@@ -268,9 +332,9 @@ impl EchobindApp {
             ip_error: None,
             port_error: None,
             frames_per_second: 60,
-            // Native high-refresh game streaming needs substantially more than
-            // 20 Mbps to avoid macroblocking during rapid full-screen motion.
-            bitrate_mbps: 100,
+            // Native high-refresh game streaming needs high headroom to keep
+            // fine foliage, UI text, and fast camera motion crisp on gigabit LAN.
+            bitrate_mbps: 120,
             resolution: VideoResolution::Native,
             jumbo_datagrams: false,
             transport: "Standard MTU".to_owned(),
@@ -299,6 +363,10 @@ impl EchobindApp {
             share_audio_only: false,
             share_remote_control: true,
             control: control::RemoteControl::default(),
+            applied_cursor_grab: egui::viewport::CursorGrab::None,
+            applied_cursor_visible: true,
+            last_viewport_fullscreen: None,
+            control_blocked: None,
             framing: framing::Framing::default(),
             watch_volume: 100,
             watch_muted: false,
@@ -368,6 +436,8 @@ impl EchobindApp {
             lost_frames: 0,
             server_stats: None,
             server_stats_received_at: None,
+            telemetry: None,
+            exit_deadline: None,
         }
     }
 
@@ -476,6 +546,8 @@ impl EchobindApp {
         let Some(session) = &self.session else {
             if self.shutdown.is_some() {
                 context.request_repaint_after(std::time::Duration::from_millis(20));
+            } else if self.exit_deadline.is_some() {
+                context.request_repaint_after(std::time::Duration::from_millis(200));
             }
             return;
         };
@@ -509,6 +581,7 @@ impl EchobindApp {
                     self.peer_video = Some(video);
                 }
                 SessionEvent::Connected(peer) => {
+                    self.record_event("connected", serde_json::json!({ "peer": peer.to_string() }));
                     self.peer = Some(peer);
                     self.peer_viewer = None;
                     self.pending_peer = None;
@@ -524,8 +597,10 @@ impl EchobindApp {
                     rejected = true;
                 }
                 SessionEvent::Disconnected(reason) => {
+                    self.record_event("disconnected", serde_json::json!({ "reason": reason }));
                     if self.mode == Mode::Host {
                         self.peer = None;
+                        self.control_blocked = None;
                         self.notice =
                             Some(Notice::new(Tone::Caution, "Viewer connection lost", reason));
                     } else if !self.reconnecting {
@@ -539,6 +614,7 @@ impl EchobindApp {
                 }
                 SessionEvent::ViewerLeft(peer) => {
                     self.peer = None;
+                    self.control_blocked = None;
                     self.notice = Some(Notice::new(
                         Tone::Neutral,
                         "Viewer left",
@@ -565,6 +641,7 @@ impl EchobindApp {
                     }
                 }
                 SessionEvent::ViewerEnded(end) => {
+                    self.record_event("viewer_ended", serde_json::json!({ "end": format!("{end:?}") }));
                     ended = Some(self.viewer_end_notice(end));
                 }
                 SessionEvent::CaptureReady => {
@@ -575,6 +652,7 @@ impl EchobindApp {
                     self.stream_height = height;
                 }
                 SessionEvent::VideoBackend(backend) => {
+                    self.record_event("video_backend", serde_json::json!({ "backend": backend }));
                     self.video_backend = backend;
                 }
                 SessionEvent::AudioBackend(backend) => {
@@ -592,6 +670,9 @@ impl EchobindApp {
                         "Viewers can't control this computer yet",
                         reason,
                     ));
+                }
+                SessionEvent::ControlBlocked(reason) => {
+                    self.control_blocked = reason;
                 }
                 SessionEvent::Stats(stats) => {
                     self.stream_fps = stats.fps;
@@ -629,8 +710,10 @@ impl EchobindApp {
                     self.video_send_failures = stats.video_send_failures;
                     self.cursor_only_frames = stats.cursor_only_frames;
                     self.stale_frames = stats.stale_frames;
+                    self.record_server_stats("host_stats", &stats);
                 }
                 SessionEvent::ServerStats(stats) => {
+                    self.record_server_stats("server_stats", &stats);
                     self.server_stats = Some(stats);
                     self.server_stats_received_at = Some(Instant::now());
                 }
@@ -656,11 +739,31 @@ impl EchobindApp {
                     self.jitter_ms = jitter_ms;
                     self.rtt_ms = rtt_ms;
                     self.lost_frames = lost_frames;
+                    self.record_event(
+                        "client_stats",
+                        serde_json::json!({
+                            "received_fps": received_fps,
+                            "decoded_fps": decoded_fps,
+                            "present_fps": self.present_fps,
+                            "present_latency_ms": self.present_latency_ms,
+                            "mbps": megabits_per_second,
+                            "dropped_frames": dropped_frames,
+                            "lost_frames": lost_frames,
+                            "reassembly_ms": reassembly_ms,
+                            "decode_ms": decode_ms,
+                            "decode_queue_ms": decode_queue_ms,
+                            "jitter_ms": jitter_ms,
+                            "rtt_ms": rtt_ms,
+                            "width": self.stream_width,
+                            "height": self.stream_height,
+                        }),
+                    );
                 }
                 SessionEvent::TransportConfigured { datagram_size } => {
                     self.transport = transport_label(datagram_size);
                 }
                 SessionEvent::Error(error) => {
+                    self.record_event("error", serde_json::json!({ "error": error }));
                     self.notice = Some(Notice::new(Tone::Danger, "Something went wrong", error));
                 }
             }
@@ -767,7 +870,8 @@ impl EchobindApp {
         self.notice = None;
 
         let repaint_context = context.clone();
-        let frame_notifier = Arc::new(move || repaint_context.request_repaint());
+        let frame_notifier = crate::repaint::frame_notifier(repaint_context.clone())
+            .unwrap_or_else(|_| Arc::new(move || repaint_context.request_repaint()));
         match DesktopSession::start_client(
             address,
             self.audio_output_device.clone(),
@@ -929,6 +1033,7 @@ impl EchobindApp {
         self.peer_viewer = None;
         self.peer_video = None;
         self.remote_cursor = None;
+        self.control_blocked = None;
         self.control = control::RemoteControl::default();
         self.framing.recenter();
         self.clear_texture();
@@ -1126,6 +1231,7 @@ impl EchobindApp {
 
     fn set_fullscreen(&mut self, context: &egui::Context, fullscreen: bool) {
         self.fullscreen = fullscreen;
+        self.last_viewport_fullscreen = Some(fullscreen);
         context.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
     }
 
@@ -1153,10 +1259,11 @@ impl EchobindApp {
         control::Stage::new(video_rect, view)
     }
 
-    /// Draws the host's pointer for a viewer that only watches. A viewer in
-    /// control uses its own native cursor, which the host's pointer follows.
+    /// Draws the host's pointer for a watch-only viewer or a pointer-locked
+    /// viewer (when the host hardware cursor is visible). In normal absolute
+    /// control the viewer uses its own native cursor directly.
     fn paint_remote_cursor(&self, painter: &egui::Painter, video_rect: egui::Rect) {
-        if self.controlling() {
+        if self.controlling() && !self.control.pointer_locked {
             return;
         }
         let Some(cursor) = self.remote_cursor.filter(|cursor| cursor.visible) else {
@@ -1203,20 +1310,45 @@ impl eframe::App for EchobindApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let context = ui.ctx().clone();
-        let toggle_fullscreen = context.input(|input| input.key_pressed(egui::Key::F11));
-        let exit_fullscreen =
-            self.fullscreen && context.input(|input| input.key_pressed(egui::Key::Escape));
-        if toggle_fullscreen || exit_fullscreen {
-            self.set_fullscreen(&context, !self.fullscreen);
+        if self
+            .exit_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.reset_cursor_mode(&context);
+            self.shut_down();
+            context.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
         }
-        if self.mode == Mode::Connect && context.input(|input| input.key_pressed(egui::Key::F10)) {
-            self.health_open = !self.health_open;
-        }
-        if self.mode == Mode::Connect && context.input(|input| input.key_pressed(egui::Key::F9)) {
-            self.framing.fill = !self.framing.fill;
+        let os_fullscreen = context.input(|input| input.viewport().fullscreen);
+        if os_fullscreen != self.last_viewport_fullscreen {
+            self.last_viewport_fullscreen = os_fullscreen;
+            if let Some(fullscreen) = os_fullscreen {
+                self.fullscreen = fullscreen;
+            }
         }
         self.process_session_updates(&context);
-        self.forward_input(&context);
+        let actions = self.forward_input(&context);
+        let compact = Self::compact(&context);
+        for action in actions {
+            match action {
+                control::ViewerToggle::PointerLock => {
+                    self.set_pointer_locked(&context, !self.control.pointer_locked);
+                }
+                control::ViewerToggle::Fullscreen => {
+                    self.set_fullscreen(&context, !self.fullscreen);
+                }
+                control::ViewerToggle::Stats => {
+                    if compact && !self.fullscreen {
+                        self.drawer_open = !self.drawer_open;
+                    } else {
+                        self.health_open = !self.health_open;
+                    }
+                }
+                control::ViewerToggle::Fill => {
+                    self.framing.fill = !self.framing.fill;
+                }
+            }
+        }
         // Saved hosts are probed only while their list is on screen.
         self.presence.watch(
             self.saved.sessions().iter().map(|saved| saved.address),
@@ -1235,6 +1367,11 @@ impl eframe::App for EchobindApp {
                     }
                 });
             self.show_fullscreen_stats(&context);
+            self.show_pointer_lock_hint(&context);
+            self.sync_cursor_mode(&context);
+            if self.control.show_lock_hint() {
+                context.request_repaint_after(Duration::from_millis(250));
+            }
             return;
         }
 
@@ -1254,10 +1391,55 @@ impl eframe::App for EchobindApp {
                     .inner_margin(theme::GUTTER as i8),
             )
             .show(ui, |ui| self.show_body(ui));
+        self.sync_cursor_mode(&context);
     }
 }
 
 impl EchobindApp {
+    fn record_event(&self, kind: &str, mut data: serde_json::Value) {
+        let Some(telemetry) = &self.telemetry else {
+            return;
+        };
+        if let serde_json::Value::Object(map) = &mut data {
+            map.insert("kind".to_owned(), serde_json::Value::from(kind));
+        }
+        telemetry.record(data);
+    }
+
+    fn record_server_stats(&self, kind: &str, stats: &ServerStats) {
+        self.record_event(
+            kind,
+            serde_json::json!({
+                "fps": stats.fps,
+                "source_fps": stats.source_fps,
+                "mbps": stats.megabits_per_second,
+                "capture_ms": stats.capture_ms,
+                "copy_wait_ms": stats.copy_wait_ms,
+                "convert_wait_ms": stats.convert_wait_ms,
+                "map_ms": stats.map_ms,
+                "submit_ms": stats.submit_ms,
+                "completion_wait_ms": stats.completion_wait_ms,
+                "bitstream_ms": stats.bitstream_ms,
+                "encode_ms": stats.encode_ms,
+                "encode_queue_ms": stats.encode_queue_ms,
+                "send_ms": stats.send_ms,
+                "dxgi_timeouts": stats.dxgi_timeouts,
+                "dxgi_backlog": stats.dxgi_backlog,
+                "dxgi_backlog_max": stats.dxgi_backlog_max,
+                "pacing_skips": stats.pacing_skips,
+                "slot_busy_skips": stats.slot_busy_skips,
+                "preprocess_busy_skips": stats.preprocess_busy_skips,
+                "no_free_slot_skips": stats.no_free_slot_skips,
+                "stale_frames": stats.stale_frames,
+                "nvenc_submissions": stats.nvenc_submissions,
+                "nvenc_completions": stats.nvenc_completions,
+                "gpu_priority_class": stats.gpu_priority_class,
+                "nvenc_buffer_count": stats.nvenc_buffer_count,
+                "video_send_failures": stats.video_send_failures,
+            }),
+        );
+    }
+
     /// Stops the session in place, so its peer gets a goodbye before the
     /// process exits, and waits for any earlier shutdown to finish.
     fn shut_down(&mut self) {

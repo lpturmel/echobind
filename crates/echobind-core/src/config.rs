@@ -1,5 +1,16 @@
 use serde::{Deserialize, Serialize};
 
+/// The host's operating system, advertised so cross-platform viewers can
+/// avoid OS-specific shortcut traps (such as macOS Command triggering Windows
+/// Win-key shortcuts).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostOs {
+    Windows,
+    MacOs,
+    Linux,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -10,6 +21,13 @@ pub struct SessionConfig {
     /// viewer. Hosts that predate remote control never set it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remote_control: bool,
+    /// The host supports relative pointer deltas (`RemoteEvent::PointerDelta`)
+    /// for pointer-locked game control.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relative_pointer: bool,
+    /// The host's operating system, when advertised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_os: Option<HostOs>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +91,8 @@ mod tests {
             }),
             video: None,
             remote_control: false,
+            relative_pointer: false,
+            host_os: None,
         };
 
         let json = serde_json::to_vec(&config).unwrap();
@@ -98,6 +118,8 @@ mod tests {
                 datagram_size: default_video_datagram_size(),
             }),
             remote_control: true,
+            relative_pointer: true,
+            host_os: Some(HostOs::Windows),
         };
 
         let json = serde_json::to_vec(&config).unwrap();
@@ -120,6 +142,8 @@ mod tests {
         }"#;
         let config: SessionConfig = serde_json::from_slice(json).unwrap();
         assert!(!config.remote_control);
+        assert!(!config.relative_pointer);
+        assert_eq!(config.host_os, None);
         assert_eq!(
             config.video.unwrap().datagram_size,
             crate::protocol::STANDARD_DATAGRAM_SIZE as u16

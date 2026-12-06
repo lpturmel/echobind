@@ -17,7 +17,7 @@ use std::{
 pub const MAX_CLIPBOARD_TEXT: usize = 256 * 1024;
 const CLIPBOARD_CHUNK: usize = 1024;
 /// How long the oldest unacknowledged event waits before it is sent again.
-pub const RETRANSMIT_INTERVAL: Duration = Duration::from_millis(40);
+pub const RETRANSMIT_INTERVAL: Duration = Duration::from_millis(15);
 /// Bytes that may be in flight before an acknowledgement; about eight
 /// standard datagrams, so a large paste needs only a few round trips.
 const WINDOW_BYTES: usize = 8 * MAX_EVENTS_PAYLOAD;
@@ -31,6 +31,7 @@ const KEY: u8 = 4;
 const SHORTCUT: u8 = 5;
 const CLIPBOARD_TEXT: u8 = 6;
 const RELEASE_ALL: u8 = 7;
+const POINTER_DELTA: u8 = 8;
 const CLIPBOARD_FIRST: u8 = 1;
 const CLIPBOARD_LAST: u8 = 1 << 1;
 
@@ -74,6 +75,12 @@ pub enum RemoteEvent {
         x: u16,
         y: u16,
     },
+    /// Relative pointer motion for pointer-locked game control (raw mouse
+    /// deltas rather than absolute screen coordinates).
+    PointerDelta {
+        dx: i16,
+        dy: i16,
+    },
     Button {
         button: MouseButton,
         pressed: bool,
@@ -111,6 +118,11 @@ impl RemoteEvent {
                 out.push(POINTER_MOVE);
                 out.extend_from_slice(&x.to_be_bytes());
                 out.extend_from_slice(&y.to_be_bytes());
+            }
+            Self::PointerDelta { dx, dy } => {
+                out.push(POINTER_DELTA);
+                out.extend_from_slice(&dx.to_be_bytes());
+                out.extend_from_slice(&dy.to_be_bytes());
             }
             Self::Button { button, pressed } => {
                 let index = MouseButton::ALL
@@ -165,6 +177,13 @@ impl RemoteEvent {
                 Self::PointerMove {
                     x: u16_at(1)?,
                     y: u16_at(3)?,
+                },
+                5,
+            )),
+            POINTER_DELTA => Ok((
+                Self::PointerDelta {
+                    dx: u16_at(1)? as i16,
+                    dy: u16_at(3)? as i16,
                 },
                 5,
             )),
@@ -470,6 +489,7 @@ mod tests {
     fn sample_events() -> Vec<RemoteEvent> {
         vec![
             RemoteEvent::PointerMove { x: 0, y: u16::MAX },
+            RemoteEvent::PointerDelta { dx: -42, dy: 128 },
             RemoteEvent::Button {
                 button: MouseButton::Forward,
                 pressed: true,

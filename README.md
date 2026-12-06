@@ -58,38 +58,59 @@ always asked about.
 
 With **Let viewers control this computer** on (the default, under **Remote
 control** in the Share panel), a viewer drives the host's keyboard and mouse.
-The viewer's own cursor is the pointer: moving it over the video moves the
-host's pointer to the same spot, with no cursor drawn into the stream. Click
-the video to give the host the keyboard; click anywhere else in Echobind, or
-switch apps, to take it back. Fullscreen always forwards the keyboard. F11,
-F10, F9, and Escape in fullscreen stay with Echobind.
+Two pointer modes are available:
+
+- **Absolute mode (default):** the viewer's own cursor drives the host pointer
+  1:1 over the video, with no duplicate cursor drawn into the stream. When a
+  game hides the host hardware cursor to draw its own in-game cursor, the
+  viewer hides the redundant local cursor while hovering over the video without
+  trapping it. Click the video to give the host the keyboard; click anywhere
+  else in Echobind, or switch apps, to take it back. Fullscreen always forwards
+  the keyboard while focused.
+- **Game / Mouse Lock mode (`Ctrl+Alt+Shift+M` or the crosshair toolbar
+  button):** locks and hides the local cursor and streams raw relative mouse
+  deltas (`MOUSEEVENTF_MOVE` on Windows, delta-tagged `CGEvent` on macOS). Use
+  this for games that use Raw Input, `ClipCursor`, edge-panning, or 3D camera
+  lock (such as League of Legends and FPS titles) so the mouse cannot hit
+  local screen edges or trigger `MOUSE_MOVE_ABSOLUTE` corner traps. Switching
+  apps, disconnecting, or pressing `Ctrl+Alt+Shift+M` immediately releases the
+  mouse and every held key or button.
+
+While controlling the host, `Escape`, `F9`, `F10`, and `F11` always reach the
+remote computer instead of being stolen by Echobind. Local viewer shortcuts use
+non-conflicting chords:
+
+- `Ctrl+Alt+Shift+M` — lock or release mouse for games (relative mode)
+- `Ctrl+Alt+Shift+F` — toggle fullscreen
+- `Ctrl+Alt+Shift+S` — hide or show stream statistics
+- `Ctrl+Alt+Shift+Z` — toggle fit / fill framing
 
 Keys travel as physical key positions, so the host's own keyboard layout
-decides what they type. Copy, cut, and paste use the host's shortcut, so
-Command-C on a Mac viewer copies on a Windows host: pasting sends the viewer's
-clipboard text (up to 256 KiB) to the host first, and copying brings the
-host's new clipboard text back to the viewer. The host's clipboard is only
-sent after a copy or cut the viewer made.
+decides what they type. On a macOS viewer controlling a Windows host, Command
+stays local (so `Cmd+Tab` and `Cmd+L` never open the Windows Start menu or lock
+the PC), while `Cmd+C`, `Cmd+X`, and `Cmd+V` still sync clipboard text and
+trigger Windows copy/cut/paste. Copy, cut, and paste use the host's shortcut:
+pasting sends the viewer's clipboard text (up to 256 KiB) to the host first,
+and copying brings the host's new clipboard text back to the viewer. The host's
+clipboard is only sent after a copy or cut the viewer made.
 
 Input uses a small acknowledged stream on the same UDP socket, so a lost
 datagram can't leave a key or button stuck down, and the host releases
-everything the viewer held when it disconnects. Each UI frame sends at most
-one pointer position. The host applies input on its own thread, apart from
-capture, encoding, and sending. A macOS host needs Echobind turned on under
-System Settings › Privacy & Security › Accessibility; it asks the first time
-it shares with control on. Windows can't inject input into elevated windows
-or the lock screen unless Echobind itself runs elevated.
-
-Press F10 while watching, or use the activity button in the toolbar, to hide
-or show the stream statistics, in fullscreen as well.
+everything the viewer held when it disconnects. The host applies input on its
+own thread, apart from capture, encoding, and sending. A macOS host needs
+Echobind turned on under System Settings › Privacy & Security › Accessibility;
+it asks the first time it shares with control on. Windows can't inject input
+into elevated windows (such as administrator launchers, UAC prompts, or
+elevated games) unless Echobind itself runs elevated; when Windows blocks
+injected input, the Share panel warns you automatically.
 
 The viewer letterboxes a host screen whose shape differs from its own, such as
-an ultrawide host on a 16:9 viewer. Press F9, or use the fill button in the
-toolbar, to fill the window instead and crop the overflow. A filled picture
-pans to show the rest: in control, push the pointer against a cropped edge to
-scroll that way, and the host's pointer stays on what is under yours; when
-only watching, the view follows the host's pointer. Fill scales the stream up,
-so it is a little softer than fit.
+an ultrawide host on a 16:9 viewer. Press `Ctrl+Alt+Shift+Z`, or use the fill
+button in the toolbar, to fill the window instead and crop the overflow. A
+filled picture pans to show the rest: in absolute control, push the pointer
+against a cropped edge to scroll that way, and the host's pointer stays on what
+is under yours; when watching or mouse-locked, the view follows the host's
+pointer. Fill scales the stream up, so it is a little softer than fit.
 
 If a viewer hears nothing from the host for 5 seconds, the stream pauses and
 the viewer reconnects on its own. The host releases a silent viewer after 10
